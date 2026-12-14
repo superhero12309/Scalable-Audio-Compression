@@ -128,6 +128,8 @@ results/          Kết quả benchmark có thể tái lập
 outputs/          Kết quả demo cục bộ, được tạo tự động và bỏ qua bởi Git
 ```
 
+`outputs/` chỉ chứa file phát sinh khi chạy demo; có thể dọn khi đã dừng ứng dụng và không cần tải kết quả cũ. Các thư mục `work/` trong kết quả benchmark là dữ liệu trung gian, không thuộc báo cáo. Giữ `data/musan/licenses/`, manifest và CSV/biểu đồ trong `results/` để bảo toàn nguồn dữ liệu và bằng chứng thực nghiệm. Âm thanh warm-up chỉ khởi tạo worker, không dùng làm dataset hoặc đưa vào số đo.
+
 API: `POST /api/compress`, `POST /api/decompress`, `GET /api/requests/{id}`, `GET /api/requests/{id}/result`, `GET /api/system`. API hỗ trợ 4 phương pháp codec, block size 1.024/4.096/16.384/65.536 và 1/2/4/8 worker. Encoder ghi **SAC v2**: metadata, một bảng tần suất chung, block độc lập sau khi đọc model, payload bit và CRC32. Decoder đọc cả **SAC v1/v2**, không cần WAV gốc. CR vẫn có thể dưới 1 khi chi phí bảng/header lớn hơn phần tiết kiệm; không có raw fallback hoặc thuật toán thay thế.
 
 Đây là demo cục bộ: trạng thái request ở RAM, file kết quả ở `outputs/`. Input/jobs cũng ở bộ nhớ; nhiều file dài có thể tốn RAM. Kiểm thử dùng dữ liệu nhỏ có kiểm soát để kiểm tra tính đúng; số đo trình bày lấy từ dataset và worker thực tế.

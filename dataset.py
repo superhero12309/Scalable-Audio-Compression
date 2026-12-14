@@ -174,7 +174,7 @@ def prepare_dataset(seed=SEED, per_group=50):
                 with request(record['source']) as response, partial.open('wb') as output:
                     shutil.copyfileobj(response, output, 1024 * 1024)
                 partial.replace(path)
-            info, digest = verify_file(path, record)
+            _, digest = verify_file(path, record)
             if record.get('expected_sha256') and digest != record['expected_sha256']:
                 raise ValueError(f'SHA256 không khớp nguồn: {path}')
             return dict(record, **dict(file_id=path.stem, file_path=path.relative_to(ROOT).as_posix(),

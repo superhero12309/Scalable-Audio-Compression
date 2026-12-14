@@ -134,9 +134,9 @@ def test_huffman_optimal_example():
     assert huffman_encode(values)[1] == 12
 
 
-def test_benchmark_preparation(tmp_path):
-    from benchmark import synthetic_audio, entropy
-    samples = synthetic_audio('speech', .2, 8000, 232)
+def test_benchmark_preparation():
+    from benchmark import warmup_audio, entropy
+    samples = warmup_audio(.2, 8000)
     assert samples.shape == (1600, 1)
     assert entropy([0, 0, 1, 1]) == (2, 1)
 

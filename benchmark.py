@@ -28,18 +28,11 @@ ROOT = Path(__file__).resolve().parent
 SEED = 232
 
 
-def synthetic_audio(category: str, seconds: float, rate: int, seed: int) -> np.ndarray:
-    """Analytic speech-like tones, musical chords, or noise; not real recordings."""
-    rng = np.random.default_rng(seed)
+def warmup_audio(seconds: float, rate: int) -> np.ndarray:
+    """Deterministic tone used only to initialize workers, outside measurements."""
     t = np.arange(round(seconds * rate)) / rate
-    if category == 'speech':
-        phase = 2 * np.pi * (130 * t + 3 * np.sin(2 * np.pi * 2 * t))
-        signal = (np.sin(phase) + .3 * np.sin(3 * phase)) * np.maximum(0, np.sin(2 * np.pi * 3 * t))
-    elif category == 'music':
-        signal = sum(np.sin(2 * np.pi * f * t) for f in (220, 277.18, 329.63)) / 3
-        signal *= .6 + .4 * np.sin(2 * np.pi * .5 * t)
-    else:
-        signal = .2 * rng.normal(size=len(t)) + .3 * np.sin(2 * np.pi * 47 * t)
+    phase = 2 * np.pi * (130 * t + 3 * np.sin(2 * np.pi * 2 * t))
+    signal = (np.sin(phase) + .3 * np.sin(3 * phase)) * np.maximum(0, np.sin(2 * np.pi * 3 * t))
     return np.clip(signal * 18000, -32768, 32767).astype(np.int16)[:, None]
 
 
@@ -121,20 +114,23 @@ def entropy(values) -> tuple[int, float]:
 
 def warmup(pool: Scheduler, directory: Path):
     source = directory / 'warmup.wav'
-    write_wav(source, synthetic_audio('speech', max(.3, pool.workers * 1024 / 44100), 44100, SEED), 44100)
+    write_wav(source, warmup_audio(max(.3, pool.workers * 1024 / 44100), 44100), 44100)
     warmed_pids = set()
     # Exercise real blocks until every process has executed work; a very short
     # first request may otherwise finish while other spawned workers import.
-    for _ in range(100):
-        request = pool.submit(source, block_size=1024)
-        result = pool.wait(request)
-        decoded = pool.wait(pool.submit(result['output'], 'decompress'))
-        warmed_pids.update(e['pid'] for e in pool.snapshot([request])['events'] if 'pid' in e)
-        Path(result['output']).unlink(missing_ok=True)
-        Path(decoded['output']).unlink(missing_ok=True)
-        if len(warmed_pids) >= pool.workers:
-            return
-    raise RuntimeError('Warm-up did not observe every worker process; no timing was recorded.')
+    try:
+        for _ in range(100):
+            request = pool.submit(source, block_size=1024)
+            result = pool.wait(request)
+            decoded = pool.wait(pool.submit(result['output'], 'decompress'))
+            warmed_pids.update(e['pid'] for e in pool.snapshot([request])['events'] if 'pid' in e)
+            Path(result['output']).unlink(missing_ok=True)
+            Path(decoded['output']).unlink(missing_ok=True)
+            if len(warmed_pids) >= pool.workers:
+                return
+        raise RuntimeError('Warm-up did not observe every worker process; no timing was recorded.')
+    finally:
+        source.unlink(missing_ok=True)
 
 
 def block_seconds(pool, request_id) -> float:
@@ -441,7 +437,7 @@ def summarize(out: Path, config: dict):
             frame['metadata_pct'] = 100 * frame.metadata_bytes / frame.compressed_bytes
             paragraphs.extend(['Tỷ lệ metadata trong toàn bộ SAC (%):',
                                markdown_table(frame.groupby(['category', 'method']).metadata_pct.mean().reset_index()),
-                               'Đối chiếu entropy với chi phí codebook: ít symbol khác nhau có thể giảm bảng tần suất. Entropy toàn file chỉ mang tính mô tả; cây Huffman được dựng riêng từng block.'])
+                               'Đối chiếu entropy với chi phí codebook: ít symbol khác nhau có thể giảm bảng tần suất. Cây Huffman được dựng một lần trên phân bố symbol toàn file và dùng chung cho các block.'])
         if name == 'lossy':
             paragraphs.append('Đã đối chiếu từng mẫu khôi phục của quantized và quantized-delta tại cùng Q: khớp nhau. CR phụ thuộc phân bố symbol và metadata; không mặc định delta tốt hơn.')
             paired = frame[frame.method == 'quantized'].merge(frame[frame.method == 'quantized_delta'],
