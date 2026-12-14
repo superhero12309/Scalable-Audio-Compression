@@ -75,3 +75,26 @@ in end-to-end response. Arrival is captured before input preparation; burst
 registration is atomic. Settings change only while idle. Close drains work.
 72 tests pass, including actual concurrent requests and deterministic virtual
 policy tests (8.5 FCFS / 6.0 SRPT), which are not benchmark measurements.
+
+## API and Gradio (phase 6)
+
+```sh
+python app.py
+```
+
+Open http://127.0.0.1:8000/ui/ (demo) or /docs (interactive API).
+POST `/api/compress`: multipart file, method, q, block_size; returns request ID
+with HTTP 202. POST `/api/decompress`: multipart SAC file. GET
+`/api/requests/{id}`: progress; GET `/api/requests/{id}/result`: download;
+GET `/api/system`: requests, worker slots and measured execution events.
+Invalid uploads return 400, unknown IDs 404, unfinished downloads 409.
+
+Both UI tabs submit to the same scheduler as the API. Gradio listeners allow
+concurrent callers explicitly; global queue default concurrency is 32. The
+system demo atomically registers bursts, or paces actual arrivals at the
+chosen interval. Waiting for arrivals is not simulated processing time.
+A generator streams actual progress; the timeline uses worker timestamps.
+Audio metrics use full WAV and full SAC sizes; times shown here are end-to-end
+encoding/decoding request responses, including queueing. Files are UUID-named.
+The demo is intended for trusted local use; history/uploads persist in outputs
+until manually cleaned while the server is stopped. 74 tests pass.

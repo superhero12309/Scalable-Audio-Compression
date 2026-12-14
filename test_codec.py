@@ -62,6 +62,38 @@ def test_close_drains(tmp_path):
         scheduler.submit(source)
 
 
+def test_api_roundtrip(tmp_path):
+    from fastapi.testclient import TestClient
+    from app import create_app
+    source = tmp_path / 'audio.wav'
+    values = np.arange(-1200, 1200, dtype=np.int16).reshape(-1, 2)
+    write_wav(source, values, 44100)
+    with TestClient(create_app(with_ui=False, workers=2, output_dir=tmp_path / 'server')) as client:
+        assert client.get('/api/requests/missing').status_code == 404
+        assert client.post('/api/compress', files={'file': ('bad.wav', b'bad')}).status_code == 400
+        response = client.post('/api/compress', files={'file': ('audio.wav', source.read_bytes())},
+                               data={'method': 'delta', 'block_size': 1024})
+        assert response.status_code == 202
+        key = response.json()['request_id']
+        client.app.state.scheduler.wait(key)
+        assert client.get(f'/api/requests/{key}').json()['status'] == 'completed'
+        packed = client.get(f'/api/requests/{key}/result')
+        assert packed.status_code == 200
+        response = client.post('/api/decompress', files={'file': ('saved.sac', packed.content)})
+        decoded_key = response.json()['request_id']
+        client.app.state.scheduler.wait(decoded_key)
+        restored = tmp_path / 'restored.wav'
+        restored.write_bytes(client.get(f'/api/requests/{decoded_key}/result').content)
+        np.testing.assert_array_equal(read_wav(restored)[0], values)
+        assert client.get('/api/system').json()['workers'] == 2
+
+
+def test_ui_build():
+    from app import create_app
+    app = create_app()
+    assert any(getattr(route, 'path', None) == '/ui' for route in app.routes)
+
+
 @pytest.mark.parametrize('method', METHODS)
 @pytest.mark.parametrize('channels', [1, 2])
 @pytest.mark.parametrize('frames', [0, 1, 2051])
