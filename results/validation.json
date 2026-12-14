@@ -1,0 +1,43 @@
+{
+  "tests": {
+    "command": "pytest -v",
+    "passed": 84,
+    "failed": 0
+  },
+  "api": "Real ProcessPoolExecutor upload/status/download round trip passed",
+  "browser": {
+    "engine": "Installed Microsoft Edge via standalone Playwright",
+    "compression": "PCM exact match 100%, SAC and WAV downloads, waveform rendered",
+    "system_demo": "Multiple uploads, four real scheduler requests, measured timeline rendered",
+    "results_tab": "Verified measured full summary, CSV downloads and image gallery rendered",
+    "dynamic_arrivals": "Live progress visible at 1 of 4 arrivals; all 4 requests completed",
+    "shared_scheduler": "Exactly one scheduler during mounted FastAPI + Gradio lifespan"
+  },
+  "platform_tested": "Windows, Python 3.10.11",
+  "linux": "Spawn-compatible implementation; not executed on Linux in this environment",
+  "full_benchmark": {
+    "passed": true,
+    "rows": {
+      "lossless": 180,
+      "lossy": 1080,
+      "parallel": 12,
+      "block_size": 12,
+      "scheduling": 72,
+      "requests": 756,
+      "parallel_events": 100710,
+      "scheduling_events": 82620
+    },
+    "checks": [
+      "3 repetitions per configuration",
+      "All lossless PCM exact",
+      "Both lossy methods have identical quality at each Q",
+      "756 completed real requests",
+      "No duplicate or missing blocks",
+      "No overlapping logical worker slots",
+      "Dispatch <= execution start <= execution end",
+      "Response, P95 and makespan independently recomputed from raw events"
+    ]
+  },
+  "quick_benchmark": "Final python benchmark.py --experiment all --quick completed successfully with 3 repetitions",
+  "validated_implementation_commit": "2bf8509e964400f05eb09de83cdb2f1e6ae09e93"
+}
