@@ -1,6 +1,7 @@
 """Fixed and randomized correctness tests; timing results belong in benchmarks."""
 import numpy as np
 import pytest
+from pathlib import Path
 
 from codec import read_wav, write_wav, huffman_encode, huffman_decode
 from codec import transform, inverse_transform, quality_metrics, METHODS, QUANTIZATION_STEPS
@@ -92,6 +93,39 @@ def test_ui_build():
     from app import create_app
     app = create_app()
     assert any(getattr(route, 'path', None) == '/ui' for route in app.routes)
+
+
+def test_huffman_optimal_example():
+    values = [1000, 1002, 1004, 1006, 1004, 1002]
+    assert huffman_encode(values)[1] == 12
+
+
+def test_benchmark_preparation(tmp_path):
+    from benchmark import synthetic_audio, resample_offline, entropy
+    samples = synthetic_audio('speech', .2, 8000, 232)
+    assert samples.shape == (1600, 1)
+    assert resample_offline(samples, 8000).shape == (8820, 1)
+    assert entropy([0, 0, 1, 1]) == (2, 1)
+
+
+def test_busy_configuration_and_worker_error(tmp_path):
+    from codec import HEADER, BLOCK_HEADER
+    source = tmp_path / 'input.wav'
+    write_wav(source, np.arange(10000, dtype=np.int16)[:, None], 8000)
+    with Scheduler(1, output_dir=tmp_path / 'out') as scheduler:
+        key = scheduler.submit(source, block_size=1024)
+        with pytest.raises(ValueError, match='busy'):
+            scheduler.configure(2, 'SRPT')
+        scheduler.wait(key)
+        corrupted = tmp_path / 'corrupted.sac'
+        raw = bytearray(Path(scheduler.status(key)['output']).read_bytes())
+        raw[HEADER.size + BLOCK_HEADER.size] ^= 128
+        corrupted.write_bytes(raw)
+        bad = scheduler.submit(corrupted, 'decompress')
+        with pytest.raises(ValueError, match='checksum'):
+            scheduler.wait(bad)
+        good = scheduler.submit(source)
+        assert scheduler.wait(good)['status'] == 'completed'
 
 
 @pytest.mark.parametrize('method', METHODS)

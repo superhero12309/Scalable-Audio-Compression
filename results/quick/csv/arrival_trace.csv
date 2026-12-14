@@ -1,0 +1,11 @@
+concurrent_requests,arrival_kind,ordinal,source,duration_group,planned_offset_seconds
+1,burst,0,work\scheduling_long.wav,long,0.0
+1,dynamic,0,work\scheduling_long.wav,long,0.0
+4,burst,0,work\scheduling_long.wav,long,0.0
+4,burst,1,work\scheduling_short.wav,short,0.0
+4,burst,2,work\scheduling_medium.wav,medium,0.0
+4,burst,3,work\scheduling_medium.wav,medium,0.0
+4,dynamic,0,work\scheduling_long.wav,long,0.0
+4,dynamic,1,work\scheduling_short.wav,short,0.01944290762266302
+4,dynamic,2,work\scheduling_medium.wav,medium,0.05703600310204715
+4,dynamic,3,work\scheduling_medium.wav,medium,0.08907161161327407

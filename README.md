@@ -98,3 +98,62 @@ Audio metrics use full WAV and full SAC sizes; times shown here are end-to-end
 encoding/decoding request responses, including queueing. Files are UUID-named.
 The demo is intended for trusted local use; history/uploads persist in outputs
 until manually cleaned while the server is stopped. 74 tests pass.
+
+## Dataset and experiments (phase 7)
+
+```sh
+python benchmark.py --experiment all --quick --output results/quick
+python benchmark.py --dataset public --prepare-only
+python benchmark.py --experiment all --dataset public
+python benchmark.py --experiment lossless
+python benchmark.py --experiment lossy
+python benchmark.py --experiment parallel
+python benchmark.py --experiment scheduling
+python benchmark.py --experiment all
+```
+
+The default dataset is explicitly synthetic, with a fixed seed. Full mode
+creates 30 files (10/category), 10-19 seconds at 44.1 kHz, including three
+stereo fixtures. Quick mode uses three 0.3-second synthetic files and fewer
+configurations to verify the whole pipeline. Use separate output directories
+for quick, full, public and synthetic results. A conflicting existing output
+mode is rejected. `--manifest path.csv` accepts prepared user data. All
+configurations run at least three times and warm the process pool separately.
+
+Public preparation downloads only 10 digit utterances, 10 ESC-10 clips and
+10 isolated piano notes, not entire datasets. Sources and usage rights:
+
+- [FSDD](https://github.com/Jakobovski/free-spoken-digit-dataset):
+  CC BY-SA 4.0, Zohar Jackson and contributors; pinned Git revision in code.
+- [ESC-50 / ESC-10](https://github.com/karolpiczak/ESC-50): only rows marked
+  esc10 are selected (CC BY 3.0); retain the repository LICENSE for original
+  Freesound attribution. Pinned Git revision in code.
+- [University of Iowa MIS](https://theremin.music.uiowa.edu/mis.html):
+  Lawrence Fritts, permission to use recordings in any project without
+  restrictions; no standardized CC/SPDX license is asserted. Piano AIFF PCM
+  is converted to WAV offline without an audio codec dependency.
+
+Preparation averages channels to mono, linearly interpolates to 44.1 kHz,
+then repeats/crops source clips to the target duration. The last item in each
+category becomes a stereo validation fixture with a shifted right channel.
+These are **prepared derivatives**, not natural continuous 10-19-second
+recordings; piano notes are not complete songs. These transformations happen
+only in dataset preparation, never during compression. Manifest CSVs contain
+source URLs, rights, transformations and SHA256 checksums. Download errors
+are reported, with no silent replacement by synthetic data.
+
+Full lossless/lossy experiments measure all files. Parallel mode evaluates
+1/2/4/8 workers and 1024/4096/16384/65536-sample blocks. Scheduling evaluates
+1/2/4/8/16/32 requests, burst and dynamic traces, FCFS and SRPT, at two workers
+and 4096-sample blocks. Its derived short/medium/long fixtures are 5/20/120 s
+at 8 kHz (prepared offline to keep CPU/RAM costs manageable). Both policies
+receive the same fixed trace. Actual arrivals and per-block execution events
+are exported; no simulated processing delays enter measurements.
+
+CSV rows retain individual repetitions. Results include quality, metadata
+cost, symbol entropy/unique counts, wall times, worker times, speedup,
+efficiency, per-request response and P95. Figures use PNG (220 dpi) and SVG;
+waveform and Gantt previews use PNG. Hardware, OS, versions and seed are in
+config.json. The summary is generated from measured CSVs. Quick results are
+available in results/quick and are smoke tests, not scalability claims.
+77 tests pass; the full benchmark will be recorded in phase 8.

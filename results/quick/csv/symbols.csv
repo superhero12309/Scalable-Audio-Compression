@@ -1,0 +1,7 @@
+file_id,category,method,unique_symbols,entropy_bits_per_symbol
+synthetic_quick_speech_00,speech,huffman,6537,7.9974591086014115
+synthetic_quick_speech_00,speech,delta,1309,6.309054389946376
+synthetic_quick_music_00,music,huffman,9793,13.122988102608122
+synthetic_quick_music_00,music,delta,1142,9.785582701192109
+synthetic_quick_environment_00,environment,huffman,9680,13.104624298258058
+synthetic_quick_environment_00,environment,delta,9413,13.056243342086217

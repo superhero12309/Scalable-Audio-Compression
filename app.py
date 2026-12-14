@@ -158,7 +158,7 @@ def build_demo(server: FastAPI) -> gr.Blocks:
         with gr.Tab('Audio Compression & Decompression'):
             with gr.Row():
                 with gr.Column():
-                    upload = gr.File(label='Original WAV', file_types=['.wav'], type='filepath')
+                    upload = gr.File(label='Original WAV', file_types=['.wav'], type='filepath', height=140)
                     original_audio = gr.Audio(label='Original audio', type='filepath')
                     metadata = gr.JSON(label='Audio information')
                     method = gr.Dropdown(list(METHODS), value='delta', label='Compression method')
@@ -166,15 +166,15 @@ def build_demo(server: FastAPI) -> gr.Blocks:
                     block_size = gr.Dropdown(list(BLOCK_SIZES), value=16384, label='Samples per block')
                     encode_button = gr.Button('Compress and compare', variant='primary')
                 with gr.Column():
-                    packed = gr.File(label='Download compressed SAC')
-                    reconstructed = gr.File(label='Download reconstructed WAV')
+                    packed = gr.File(label='Download compressed SAC', height=100)
+                    reconstructed = gr.File(label='Download reconstructed WAV', height=100)
                     restored_audio = gr.Audio(label='Reconstructed audio', type='filepath')
                     metrics = gr.JSON(label='Size and reconstruction metrics')
             waveform = gr.Image(label='Original and reconstructed waveforms', type='filepath')
             gr.Markdown('### Decode a saved SAC independently')
-            sac = gr.File(label='Compressed SAC', file_types=['.sac'], type='filepath')
+            sac = gr.File(label='Compressed SAC', file_types=['.sac'], type='filepath', height=140)
             decode_button = gr.Button('Decompress')
-            decoded_download = gr.File(label='Decoded WAV')
+            decoded_download = gr.File(label='Decoded WAV', height=100)
             decoded_audio = gr.Audio(label='Decoded audio', type='filepath')
             decoded_status = gr.JSON(label='Decode status')
             upload.change(preview, upload, [original_audio, metadata], concurrency_limit=None)

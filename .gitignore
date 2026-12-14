@@ -7,3 +7,8 @@ data/**/*.zip
 outputs/*
 !outputs/.gitkeep
 *.tmp
+data/source_cache/
+results/**/work/
+results/**/listening/
+results/work/
+results/listening/
