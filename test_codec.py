@@ -114,9 +114,10 @@ def test_compression_demo_roundtrip_and_downloads(tmp_path, method):
         requests = pool.snapshot()['requests']
         assert len(requests) == 1 and requests[0]['operation'] == 'compress'
         source.unlink()  # Restore must depend only on SAC, not the uploaded WAV.
-        audio, download, restore_time = restore_audio(pool, packed)
+        audio, download, restore_time, quality = restore_audio(pool, packed)
         assert audio == download and Path(packed).read_bytes()[:4] == b'SAC1'
         assert 'Restore Time:' in restore_time
+        assert 'Chưa tính sai số' in quality
         recovered, rate = read_wav(download)
         expected = (values.astype(np.int32) // 64 * 64 + 32) if method == 'quantized' else values
         np.testing.assert_array_equal(recovered, expected)
@@ -416,3 +417,44 @@ def test_shared_codebook_checksum_and_single_storage(tmp_path):
     packed.write_bytes(raw)
     with pytest.raises(ValueError, match='checksum'):
         read_compressed(packed)
+
+
+@pytest.mark.parametrize('method', ['huffman', 'delta', 'quantized'])
+def test_restore_reports_measured_errors_against_reference(tmp_path, method):
+    import re
+    from app import compress_audio, restore_audio
+    values = np.array([-65, -64, -1, 0, 63, 64], dtype=np.int16)[:, None]
+    source = tmp_path / 'reference.wav'
+    write_wav(source, values, 8000)
+    with Scheduler(2, output_dir=tmp_path / 'out') as pool:
+        packed, _ = compress_audio(pool, source, method)
+        _, _, _, html = restore_audio(pool, packed, source)
+        displayed = re.findall(r'<strong>(.*?)</strong>', html)
+        assert displayed == [f'{31.5 / 65536 * 100:.8g}%' if method == 'quantized' else '0%']
+        assert 'MSE' not in html
+
+
+def test_restore_quality_handles_silence_and_incompatible_reference(tmp_path):
+    from app import restoration_quality
+    silent, different_rate = tmp_path / 'silent.wav', tmp_path / 'different.wav'
+    write_wav(silent, np.zeros((10, 1), dtype=np.int16), 8000)
+    write_wav(different_rate, np.zeros((10, 1), dtype=np.int16), 16000)
+    assert '<strong>0%</strong>' in restoration_quality(silent, silent)
+    assert 'Không thể đối chiếu' in restoration_quality(different_rate, silent)
+    invalid = tmp_path / 'invalid.wav'
+    invalid.write_bytes(b'not a wav')
+    assert 'Không thể đối chiếu' in restoration_quality(invalid, silent)
+
+
+def test_restore_mae_counts_all_stereo_samples_without_signed_overflow(tmp_path):
+    from app import restoration_quality
+    original, restored = tmp_path / 'original.wav', tmp_path / 'restored.wav'
+    write_wav(original, np.array([[-32768, 10], [0, 20]], dtype=np.int16), 8000)
+    write_wav(restored, np.array([[32767, 12], [3, 24]], dtype=np.int16), 8000)
+    # (65535 + 2 + 3 + 4) / 4; denominator is samples across both channels.
+    html = restoration_quality(original, restored)
+    assert f'<strong>{16386 / 65536 * 100:.8g}%</strong>' in html and '65,544 / 4' in html and '= 16386 PCM' in html
+    assert '(2 × 32,768)' in html and '65,536' in html
+    empty = tmp_path / 'empty.wav'
+    write_wav(empty, np.empty((0, 1), dtype=np.int16), 8000)
+    assert 'Không xác định MAE' in restoration_quality(empty, empty)

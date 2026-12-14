@@ -4,8 +4,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from codec import write_wav, read_wav, decompress_file
-from multiuser import make_workload, run_multiuser, request_metrics
+from codec import write_wav, read_wav, compress_file, decompress_file
+from multiuser import make_workload, make_arrivals, run_multiuser, request_metrics
 from scheduler import Scheduler
 
 
@@ -19,6 +19,14 @@ def test_workload_maps_one_request_per_user_and_rejects_missing_input(tmp_path, 
         make_workload([], 2)
     with pytest.raises(ValueError):
         make_workload(['../../outside.wav'], 2)
+    assert make_workload(['../../unused.wav'], 2, uploads=[path]) == [path] * 2
+    packed = tmp_path / 'sample.sac'
+    compress_file(path, packed)
+    assert make_workload(['../../unused.wav'], 3, uploads=[packed], operation='decompress') == [packed] * 3
+    with pytest.raises(ValueError, match='SAC'):
+        make_workload([str(path)], 2, operation='decompress')
+    with pytest.raises(ValueError):
+        make_workload([], 2, uploads=[path], operation='decompress')
 
 
 @pytest.mark.parametrize('policy,expected', [('FCFS', 0), ('SRPT', 1)])
@@ -55,17 +63,26 @@ def test_metrics_use_unrounded_real_timestamps():
     assert metrics['Total Execution Time (s)'] == 4
     assert metrics['Throughput (requests/s)'] == .5
     assert metrics['Average Request Latency (s)'] == 3
+    assert metrics['P95 Request Latency (s)'] == pytest.approx(3.9)
 
 
-def test_multiuser_compare_real_pool_same_workload_and_valid_outputs(tmp_path):
+@pytest.mark.parametrize('operation', ['compress', 'decompress'])
+def test_multiuser_compare_real_pool_same_workload_and_valid_outputs(tmp_path, operation):
     paths = []
+    originals = []
     for index, size in enumerate((16001, 2049)):
         path = tmp_path / f'file_{index}.wav'
         write_wav(path, np.random.default_rng(index).integers(-1000, 1000, (size, 2), dtype=np.int16), 8000)
-        paths.append(str(path))
+        originals.append(path)
+        if operation == 'decompress':
+            packed = tmp_path / f'file_{index}.sac'
+            compress_file(path, packed, method='quantized' if index else 'delta', q=64 if index else 1, block_size=1024)
+            paths.append(str(packed))
+        else:
+            paths.append(str(path))
     with Scheduler(2, output_dir=tmp_path / 'out') as pool:
-        updates = list(run_multiuser(pool, paths + paths[:1], 2))
-        _, dashboard, metrics, fcfs, srpt, chart = updates[-1]
+        updates = list(run_multiuser(pool, paths + paths[:1], 2, operation))
+        _, dashboard, metrics, fcfs, srpt, chart, arrivals_chart = updates[-1]
         assert metrics.Scheduler.tolist() == ['FCFS', 'SRPT']
         assert all(Path(p).is_file() for p in (fcfs, srpt))
         lines = chart.axes[0].lines
@@ -75,6 +92,9 @@ def test_multiuser_compare_real_pool_same_workload_and_valid_outputs(tmp_path):
         assert len(requests) == 6
         assert [r['source'] for r in requests[:3]] == [r['source'] for r in requests[3:]]
         assert all(r['completed'] == r['block_count'] and r['status'] == 'completed' for r in requests)
+        assert all(r['operation'] == operation for r in requests)
+        assert requests[0]['arrival'] == requests[1]['arrival'] == requests[2]['arrival']
+        assert arrivals_chart.axes[0].get_xlabel() == 'Arrival time (s)'
         for index, (line, batch) in enumerate(zip(lines, (requests[:3], requests[3:]))):
             # Plot and metrics must agree with actual completion timestamps.
             assert line.get_xdata()[-1] == pytest.approx(
@@ -83,11 +103,68 @@ def test_multiuser_compare_real_pool_same_workload_and_valid_outputs(tmp_path):
             np.testing.assert_allclose(np.diff(line.get_xdata()[1:]), np.diff(completions))
         assert 'User 3' in dashboard and '/api/requests/' in dashboard
         assert any('block chờ' in update[1] for update in updates if update[1])
-        for request, source in zip(requests, (paths + paths[:1]) * 2):
-            restored = tmp_path / f'{request["request_id"]}.wav'
-            decompress_file(request['output'], restored)
+        assert ('Tải WAV' if operation == 'decompress' else 'Tải SAC') in dashboard
+        for request, source in zip(requests, (originals + originals[:1]) * 2):
+            if operation == 'compress':
+                restored = tmp_path / f'{request["request_id"]}.wav'
+                decompress_file(request['output'], restored)
+            else:
+                restored = request['output']
             original, rate = read_wav(source)
             decoded, decoded_rate = read_wav(restored)
             assert decoded_rate == rate and decoded.shape == original.shape
-            np.testing.assert_array_equal(decoded, original)
+            expected = original.astype(np.int32) // 64 * 64 + 32 if operation == 'decompress' and source == originals[1] else original
+            np.testing.assert_array_equal(decoded, expected)
         assert {e['pid'] for e in pool.snapshot()['events']}  # Real worker processes.
+
+
+def test_arrival_generation_is_reproducible_and_preserves_manual_user_ids():
+    random = make_arrivals(12, 'Random in time window', 5, 232)
+    assert random == make_arrivals(12, 'Random in time window', 5, 232)
+    assert random != make_arrivals(12, 'Random in time window', 5, 233)
+    assert random == sorted(random) and all(0 <= value <= 5 for value in random)
+    assert make_arrivals(3, 'All at once') == [0, 0, 0]
+    assert make_arrivals(3, 'Manual', manual='2, 0; 1') == [2, 0, 1]
+
+
+@pytest.mark.parametrize('manual', ['0, 1', '-1, 0, 1', 'nan, 0, 1', 'inf, 0, 1', 'a, 0, 1'])
+def test_invalid_manual_arrivals_are_rejected(manual):
+    with pytest.raises(ValueError):
+        make_arrivals(3, 'Manual', manual=manual)
+
+
+@pytest.mark.parametrize('operation', ['compress', 'decompress'])
+def test_real_arrivals_never_enqueue_future_users_early(tmp_path, operation):
+    paths = []
+    for name, count in [('late', 8001), ('early', 513)]:
+        source = tmp_path / f'arrival_{name}.wav'
+        write_wav(source, np.arange(count, dtype=np.int16)[:, None], 8000)
+        if operation == 'decompress':
+            packed = source.with_suffix('.sac')
+            compress_file(source, packed)
+            source = packed
+        paths.append(source)
+    with Scheduler(2, output_dir=tmp_path / 'out') as pool:
+        observed_before_late = False
+        for update in run_multiuser(pool, paths, 2, operation, arrivals=[.6, 0]):
+            requests = [r for r in pool.snapshot()['requests'] if r['source'].startswith('arrival_')]
+            if requests and all('early' in r['source'] for r in requests):
+                observed_before_late = True
+        assert observed_before_late  # Late user was genuinely absent from the scheduler.
+        requests = [r for r in pool.snapshot()['requests'] if r['source'].startswith('arrival_')]
+        assert len(requests) == 4 and all(r['status'] == 'completed' for r in requests)
+        for early, late in (requests[:2], requests[2:]):
+            assert 'early' in early['source'] and 'late' in late['source']
+            assert late['arrival'] - early['arrival'] >= .5
+            assert early['completion'] < late['arrival']
+        assert update[2]['P95 Request Latency (s)'].notna().all()
+
+
+def test_arrival_sender_propagates_bad_file_errors_and_exits(tmp_path):
+    import threading
+    source = tmp_path / 'bad.sac'
+    source.write_bytes(b'bad')
+    with Scheduler(1, output_dir=tmp_path / 'out') as pool:
+        with pytest.raises(ValueError):
+            list(run_multiuser(pool, [source], 1, 'decompress', arrivals=[0]))
+    assert not any(thread.name == 'demo-arrivals' for thread in threading.enumerate())

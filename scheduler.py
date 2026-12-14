@@ -98,8 +98,8 @@ class Scheduler:
     def submit_batch(self, specifications: list[dict]) -> list[str]:
         """Prepare all jobs then atomically register a burst before dispatch starts."""
         prepared = []
+        arrival = time.perf_counter()  # One batch is one simultaneous arrival, including preparation time.
         for specification in specifications:
-            arrival = time.perf_counter()
             source = str(specification['source'])
             operation = specification.get('operation', 'compress')
             if operation == 'compress':

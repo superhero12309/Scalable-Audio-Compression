@@ -9,12 +9,14 @@ import time
 import uuid
 
 import gradio as gr
+import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from scheduler import Scheduler
 from multiuser import build_multiuser_tab, MULTIUSER_CSS
+from codec import read_wav
 
 ROOT = Path(__file__).resolve().parent
 DEMO_METHODS = [('Huffman · lossless', 'huffman'),
@@ -78,13 +80,41 @@ def compress_audio(pool, path, method):
     return encoded['output'], cards
 
 
-def restore_audio(pool, path):
+def restoration_quality(reference, restored):
+    """Errors require an actual reference WAV; SAC alone cannot supply the truth."""
+    if not reference:
+        return '<p>Chưa tính sai số: thêm WAV gốc đối chiếu trước khi nhấn Giải nén.</p>'
+    try:
+        original, rate = read_wav(reference)
+    except (ValueError, OSError):
+        return '<p>Không thể đối chiếu: WAV gốc không hợp lệ. Kết quả giải nén vẫn tải được.</p>'
+    recovered, recovered_rate = read_wav(restored)
+    if rate != recovered_rate or original.shape != recovered.shape:
+        return '<p>Không thể đối chiếu: WAV gốc phải cùng sample rate, số kênh và số mẫu với WAV giải nén.</p>'
+    if not original.size:
+        return '<p>Không xác định MAE: WAV không có mẫu PCM để đối chiếu.</p>'
+    difference = np.abs(original.astype(np.int32) - recovered.astype(np.int32))
+    total_difference = int(np.sum(difference, dtype=np.int64))
+    mae = total_difference / original.size
+    pcm16 = np.iinfo(np.int16)
+    maximum = max(abs(int(pcm16.min)), abs(int(pcm16.max)))
+    full_range = 2 * maximum
+    percentage = mae / full_range * 100
+    return ('<div class="metric-card"><small>NMAE (%) · Sai số tuyệt đối trung bình chuẩn hóa</small>'
+            f'<strong>{percentage:.8g}%</strong>'
+            f'<p>MAE = {total_difference:,} / {original.size:,} = {mae:.6g} PCM<br>'
+            f'Sai số (%) = MAE / (2 × {maximum:,}) × 100 = MAE / {full_range:,} × 100</p></div>')
+
+
+def restore_audio(pool, path, reference=None):
     """Restore a SAC container without needing the original WAV or method."""
     if not path:
         raise ValueError('Hãy upload file SAC hoặc nén một WAV trước khi restore.')
     started = time.perf_counter()
     decoded = pool.wait(pool.submit(path, 'decompress'))
-    return decoded['output'], decoded['output'], f'Restore Time: **{time.perf_counter() - started:.3f} s**'
+    elapsed = time.perf_counter() - started
+    quality = restoration_quality(reference, decoded['output'])
+    return decoded['output'], decoded['output'], f'Restore Time: **{elapsed:.3f} s**', quality
 
 
 def build_demo(server: FastAPI) -> gr.Blocks:
@@ -112,13 +142,16 @@ def build_demo(server: FastAPI) -> gr.Blocks:
                 with gr.Row():
                     with gr.Column(min_width=280):
                         sac = gr.File(label='Upload SAC · hoặc dùng file vừa nén', file_types=['.sac'],
-                                      type='filepath', height=130)
-                        gr.Markdown('Thuật toán được đọc từ file SAC. Không cần WAV gốc.')
+                                      type='filepath', height=130, elem_id='restore-sac')
+                        reference = gr.File(label='WAV gốc đối chiếu · tùy chọn để tính sai số',
+                                            file_types=['.wav'], type='filepath', height=100, elem_id='reference-audio')
+                        gr.Markdown('WAV gốc được điền sẵn khi vừa nén. SAC tải lên riêng vẫn giải nén được khi không có WAV gốc.')
                         restore_button = gr.Button('Giải nén', variant='primary')
                     with gr.Column(min_width=280):
                         restored = gr.Audio(label='Restored Audio', type='filepath', interactive=False, buttons=[])
                         decoded = gr.File(label='Download restored · WAV', interactive=False, height=90)
                         restore_time = gr.Markdown()
+                quality = gr.HTML('<p>Sai số được tính so với WAV gốc đối chiếu.</p>', elem_id='restore-quality')
 
             def preview(path):
                 return path, None, metric_cards()
@@ -126,13 +159,13 @@ def build_demo(server: FastAPI) -> gr.Blocks:
             def compress(path, method):
                 try:
                     packed, cards = compress_audio(server.state.scheduler, path, method)
-                    return packed, cards, packed
+                    return packed, cards, packed, path
                 except (ValueError, OSError, TimeoutError) as error:
                     raise gr.Error(str(error)) from error
 
-            def restore(path):
+            def restore(path, reference):
                 try:
-                    return restore_audio(server.state.scheduler, path)
+                    return restore_audio(server.state.scheduler, path, reference)
                 except (ValueError, OSError, TimeoutError) as error:
                     raise gr.Error(str(error)) from error
 
@@ -140,10 +173,13 @@ def build_demo(server: FastAPI) -> gr.Blocks:
                                              gr.update(visible=value == 'Giải nén')),
                              operation, [compression_panel, restore_panel], queue=False)
             upload.change(preview, upload, [original, packed, cards], queue=False)
-            sac.change(lambda: (None, None, ''), outputs=[restored, decoded, restore_time], queue=False)
-            run.click(compress, [upload, method], [packed, cards, sac],
+            sac.change(lambda: (None, None, '', ''), outputs=[restored, decoded, restore_time, quality], queue=False)
+            sac.upload(lambda: None, outputs=reference, queue=False)
+            reference.change(lambda path: '<p>Nhấn Giải nén để tính sai số với WAV gốc đã chọn.</p>' if path else
+                             '<p>Chưa tính sai số: cần WAV gốc đối chiếu.</p>', reference, quality, queue=False)
+            run.click(compress, [upload, method], [packed, cards, sac, reference],
                       concurrency_limit=1, concurrency_id='demo_processing')
-            restore_button.click(restore, sac, [restored, decoded, restore_time],
+            restore_button.click(restore, [sac, reference], [restored, decoded, restore_time, quality],
                       concurrency_limit=1, concurrency_id='demo_processing')
         build_multiuser_tab(server)
         demo.load(fn=None, js='''() => {

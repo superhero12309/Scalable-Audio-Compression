@@ -24,7 +24,7 @@ Nếu đã có dataset cục bộ, bỏ qua `python dataset.py`. Dataset chưa c
 Chọn **Loại thao tác**; giao diện chỉ hiện phần đang dùng và giữ lại dữ liệu khi đổi loại.
 
 1. **Nén:** upload WAV PCM signed 16-bit mono/stereo, chọn **Huffman**, **Delta + Huffman** hoặc **Uniform Quantization + Huffman**, rồi nhấn **Nén**. Nghe Original Audio và tải SAC; không tự giải nén.
-2. **Giải nén:** dùng SAC vừa nén được điền sẵn hoặc upload SAC đã lưu, rồi nhấn **Giải nén**. Nghe Restored Audio và tải WAV khôi phục; không cần WAV gốc hoặc chọn lại thuật toán.
+2. **Giải nén:** dùng SAC vừa nén được điền sẵn hoặc upload SAC đã lưu, rồi nhấn **Giải nén**. Nghe Restored Audio và tải WAV khôi phục; thuật toán được đọc từ SAC. Thêm **WAV gốc đối chiếu** để tính sai số; khi vừa nén trong demo, WAV gốc được điền tự động.
 
 Hai phương pháp đầu giữ nguyên mẫu PCM. Phương pháp lossy là **PCM → Uniform Quantization → Huffman**, dùng **Q = 64**, có mất mát và không thêm bước Delta. Block size mặc định **16.384 mẫu/kênh**. Phương pháp `quantized_delta` cũ chỉ giữ cho tương thích API/file và thí nghiệm lịch sử.
 
@@ -37,15 +37,28 @@ Hai phương pháp đầu giữ nguyên mẫu PCM. Phương pháp lossy là **PC
 
 Phần Restore hiển thị **Restore Time** riêng sau khi giải nén. Hai phần dùng chung Worker Pool và chạy theo hai thao tác độc lập.
 
+Khi có WAV gốc, phần giải nén hiển thị **NMAE (%) — Normalized Mean Absolute Error**, sai số tuyệt đối trung bình chuẩn hóa theo toàn dải PCM16: **`mean(abs(ans − cur)) / (2 × 32768) × 100`**. Mốc biên độ được lấy từ `max(abs(int16.min), abs(int16.max))`; tổng dải là **65.536**. Mẫu được đổi sang int32 trước khi trừ để không tràn số; với stereo, mẫu của cả hai kênh đều được tính. WAV đối chiếu phải cùng sample rate, số kênh và số mẫu; khi không khớp, hệ thống báo không thể đối chiếu. SAC tải lên riêng vẫn giải nén được khi không có WAV gốc nhưng sẽ báo chưa tính sai số, không tự hiển thị 0%. Khi upload SAC khác, WAV đối chiếu cũ được xóa để tránh dùng nhầm. WAV không có mẫu sẽ báo sai số không xác định. Restore Time đo bước giải nén, không gồm tính sai số.
+
 Giữ nguyên sample rate, số frame và số kênh. Lossless bảo toàn PCM; các chunk metadata phụ của WAV có thể không được giữ.
 
 ## Tab 2 · Multi-user Demo
 
-Chọn **số user**, **số worker** và **file từ dataset**, rồi nhấn nút duy nhất **Compare FCFS vs SRPT**.
+Chọn **số user**, **số worker** và **Loại thao tác**, rồi nhấn nút duy nhất **Compare FCFS vs SRPT**:
 
-Workload mặc định gồm một bản ghi MUSAN trên 5 phút trước ba file khoảng 1–2 giây. Mỗi user gửi một file theo thứ tự chọn; nếu số user lớn hơn số file, danh sách được lặp. File gốc không bị cắt, ghép, resample hoặc kéo dài. Thử **1 worker** để thấy rõ thứ tự, sau đó **2/4 worker** để quan sát xử lý đồng thời.
+- **Nén WAV:** upload một hoặc nhiều WAV cần nén. Nếu có file upload, hệ thống dùng các file này; nếu không, dùng danh sách MUSAN đã chọn.
+- **Giải nén SAC:** upload một hoặc nhiều SAC đã nén. Thuật toán, Q và block size được đọc từ từng SAC; kết quả tải xuống là WAV.
 
-Mỗi lượt chạy dùng **Delta + Huffman, Q = 1, block size = 16.384**. Hệ thống warm-up các worker, chạy **FCFS**, rồi **SRPT** trên cùng danh sách file, thứ tự user và số worker. Các request được đăng ký thành một batch trước khi dispatch. Mọi user dùng **cùng Scheduler và ProcessPoolExecutor của ứng dụng**, không tạo pool riêng cho từng user.
+Workload nén mặc định gồm một bản ghi MUSAN trên 5 phút trước ba file khoảng 1–2 giây. Với cả hai loại, mỗi user gửi một file theo thứ tự chọn; nếu số user lớn hơn số file, danh sách được lặp. File gốc không bị cắt, ghép, resample hoặc kéo dài. Thử **1 worker** để thấy rõ thứ tự, sau đó **2/4 worker** để quan sát xử lý đồng thời.
+
+Workload nén dùng **Delta + Huffman, Q = 1, block size = 16.384**; workload giải nén dùng đúng cấu hình lưu trong SAC. Hệ thống warm-up các worker, chạy **FCFS**, rồi **SRPT** trên cùng loại thao tác, danh sách file, arrival trace và số worker. Mọi user dùng **cùng Scheduler và ProcessPoolExecutor của ứng dụng**, không tạo pool riêng cho từng user.
+
+**Arrival Mode** có ba lựa chọn:
+
+- **All at once:** mọi user gửi tại giây 0, đăng ký cùng một batch.
+- **Random in time window:** sinh uniform trong `[0, T]`, sắp theo thời gian và gán file lần lượt cho các user. Chỉ chế độ này hiện **Time Window (seconds)** và **Random Seed**; cùng seed/cấu hình tạo cùng lịch cho cả hai scheduler.
+- **Manual:** nhập một mốc giây cho mỗi user, ví dụ `0, 0.5, 1, 2`. Thứ tự tương ứng User 1, User 2, ...; có thể nhập thời điểm không tăng dần, demo vẫn gửi theo thứ tự arrival.
+
+Bảng **User ID / File name / Arrival time** cập nhật trước khi chạy. Sender chỉ gọi scheduler khi tới mốc đã định; user chưa đến chưa có request trong scheduler. Các user có cùng mốc được gửi cùng một batch. **Arrival Timeline** phân biệt lịch dự kiến với thời điểm tiếp nhận thật của FCFS/SRPT. Tiền xử lý file, dựng bảng Huffman và tải máy có thể làm việc gửi thực tế trễ hơn dự kiến; các mốc thực được ghi lại, không thay bằng timing giả. Bộ gửi lịch đến chỉ là một thread điều phối, không tạo thêm CPU worker pool.
 
 Giao diện hiển thị:
 
@@ -54,15 +67,17 @@ Giao diện hiển thị:
 - **Tiến độ file:** số block đã xong và phần trăm hoàn thành; cùng màu user xuyên suốt hai lượt.
 - **Worker Timeline FCFS/SRPT:** mỗi đoạn màu là khoảng chạy thực tế của một block; hai hình dùng chung thang thời gian để đối chiếu.
 - **Completed requests over time:** đường bậc thang tăng tại thời điểm file đã nén và ghép xong.
-- **Bảng so sánh:** Throughput, Average Request Latency và Total Execution Time.
+- **Bảng so sánh:** Total Execution Time, Average/P95 Request Latency và Throughput.
+- **Arrival Timeline:** cùng màu user, vòng tròn là lịch dự kiến; mũi tên/ô vuông là arrival thực tế của FCFS/SRPT. Chi tiết hàng đợi/tiến độ được thu gọn để giữ màn hình gọn.
 
 | Chỉ số | Cách đo |
 | --- | --- |
-| Total Execution Time (s) | Từ lúc bắt đầu gửi batch đến khi request cuối hoàn tất |
+| Total Execution Time (s) | Từ giây 0 của lượt chạy tới khi request cuối hoàn tất, gồm cả khoảng chờ arrival |
 | Throughput (requests/s) | Số request hoàn tất / Total Execution Time |
 | Average Request Latency (s) | Trung bình thời điểm hoàn tất trừ thời điểm tiếp nhận từng request |
+| P95 Request Latency (s) | Phân vị 95 của latency thực tế, tính trước khi làm tròn |
 
-Các mốc dùng `perf_counter`; số liệu không gồm warm-up, vẽ biểu đồ hay truyền file qua HTTP. Khoảng trống đầu timeline là thời gian chuẩn bị/điều phối. Chu kỳ cập nhật tiến độ 0,2 giây; request ngắn có thể xong giữa hai lần cập nhật. Không có dữ liệu giả hoặc trì hoãn worker để dựng animation.
+Các mốc dùng `perf_counter`; số liệu không gồm warm-up, vẽ biểu đồ kết quả sau khi hoàn tất hay truyền file qua HTTP. Khoảng trống timeline thể hiện thời gian chờ arrival, chuẩn bị hoặc điều phối. Chu kỳ cập nhật tiến độ 0,1 giây; request ngắn có thể xong giữa hai lần cập nhật. Không có dữ liệu giả hoặc trì hoãn worker để dựng animation.
 
 FCFS ưu tiên request đến trước. SRPT xấp xỉ thời gian còn lại bằng **số mẫu chưa hoàn tất**, gồm cả block đang chạy; chỉ đổi ưu tiên tại ranh giới block. SRPT có thể giảm latency cho file ngắn nhưng không đảm bảo tăng throughput, và có thể khiến file dài chờ lâu hơn. Tải máy và thứ tự hai lượt ảnh hưởng số đo; demo không thay thế benchmark lặp nhiều lần.
 
