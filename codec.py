@@ -79,6 +79,8 @@ def read_wav(path: str | Path) -> tuple[np.ndarray, int]:
             if audio.getsampwidth() != 2 or audio.getnchannels() not in (1, 2) or audio.getcomptype() != 'NONE':
                 raise ValueError('Expected uncompressed PCM signed 16-bit WAV, mono or stereo.')
             frames, channels, rate = audio.getnframes(), audio.getnchannels(), audio.getframerate()
+            if not 1 <= rate <= 768000:
+                raise ValueError('Supported WAV sample rates are 1-768000 Hz.')
             raw = audio.readframes(frames)
             if len(raw) != frames * channels * 2:
                 raise ValueError('Truncated WAV sample data.')

@@ -34,6 +34,8 @@ def test_shared_pool(tmp_path, policy):
         write_wav(path, np.random.default_rng(i).integers(-2000, 2000, (length, 2), dtype=np.int16), 8000)
         paths.append(path)
     with Scheduler(2, policy, tmp_path / 'outputs') as scheduler:
+        from benchmark import warmup
+        warmup(scheduler, tmp_path / 'outputs')
         ids = scheduler.submit_batch([dict(source=p, block_size=1024) for p in paths])
         statuses = [scheduler.wait(key) for key in ids]
         with ThreadPoolExecutor(4) as clients:
@@ -90,9 +92,15 @@ def test_api_roundtrip(tmp_path):
 
 
 def test_ui_build():
+    import threading
+    from fastapi.testclient import TestClient
     from app import create_app
+    before = sum(t.name == 'audio-scheduler' for t in threading.enumerate())
     app = create_app()
     assert any(getattr(route, 'path', None) == '/ui' for route in app.routes)
+    with TestClient(app):
+        assert sum(t.name == 'audio-scheduler' for t in threading.enumerate()) == before + 1
+        assert app.state.scheduler is not None
 
 
 def test_huffman_optimal_example():
@@ -126,6 +134,87 @@ def test_busy_configuration_and_worker_error(tmp_path):
             scheduler.wait(bad)
         good = scheduler.submit(source)
         assert scheduler.wait(good)['status'] == 'completed'
+
+
+@pytest.mark.parametrize('policy', ['FCFS', 'SRPT'])
+def test_arrival_at_block_boundary(tmp_path, monkeypatch, policy):
+    """Gate real dispatcher futures deterministically; no artificial timings."""
+    from concurrent.futures import Future
+    import threading
+
+    class ControlledPool:
+        def __init__(self):
+            self.calls = []
+            self.condition = threading.Condition()
+
+        def submit(self, fn, *args):
+            future = Future()
+            with self.condition:
+                self.calls.append((future, fn, args))
+                self.condition.notify_all()
+            return future
+
+        def complete(self, index):
+            with self.condition:
+                assert self.condition.wait_for(lambda: len(self.calls) > index, timeout=10)
+                future, fn, args = self.calls[index]
+            future.set_result(fn(*args))
+
+        def shutdown(self, **kwargs):
+            pass
+
+    controlled = ControlledPool()
+    monkeypatch.setattr(Scheduler, '_new_pool', lambda _: controlled)
+    sources = []
+    for name, blocks in [('A', 8), ('B', 2)]:
+        path = tmp_path / f'{name}.wav'
+        write_wav(path, np.zeros((blocks * 1024, 1), dtype=np.int16), 8000)
+        sources.append(path)
+    with Scheduler(1, policy, tmp_path / 'out') as scheduler:
+        a = scheduler.submit(sources[0], block_size=1024)
+        with controlled.condition:
+            assert controlled.condition.wait_for(lambda: len(controlled.calls) == 1, timeout=10)
+        b = scheduler.submit(sources[1], block_size=1024)
+        for index in range(10):
+            controlled.complete(index)
+        scheduler.wait(a)
+        scheduler.wait(b)
+        order = [e['request_id'] for e in scheduler.snapshot()['events']]
+    assert order == ([a] * 8 + [b] * 2 if policy == 'FCFS' else [a] + [b] * 2 + [a] * 7)
+
+
+def test_pool_submission_failure(tmp_path, monkeypatch):
+    class BrokenPool:
+        def submit(self, *args):
+            raise RuntimeError('worker pool unavailable')
+
+        def shutdown(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(Scheduler, '_new_pool', lambda _: BrokenPool())
+    source = tmp_path / 'audio.wav'
+    write_wav(source, np.zeros((10, 1), dtype=np.int16), 8000)
+    with Scheduler(1, output_dir=tmp_path / 'out') as scheduler:
+        key = scheduler.submit(source)
+        with pytest.raises(ValueError, match='pool unavailable'):
+            scheduler.wait(key, timeout=5)
+        assert scheduler.status(key)['running'] == 0
+
+
+def test_decode_in_fresh_program(tmp_path):
+    import subprocess
+    import sys
+    values = np.random.default_rng(44).integers(-32768, 32768, (3001, 2), dtype=np.int16)
+    source, packed, restored = [tmp_path / name for name in ('original.wav', 'saved.sac', 'restored.wav')]
+    write_wav(source, values, 48000)
+    compress_file(source, packed, block_size=1024)
+    source.unlink()
+    subprocess.run([sys.executable, '-c',
+                    'import sys; from codec import decompress_file; decompress_file(sys.argv[1], sys.argv[2])',
+                    str(packed), str(restored)], cwd=Path(__file__).resolve().parent, check=True, timeout=30)
+    recovered, rate = read_wav(restored)
+    assert rate == 48000
+    np.testing.assert_array_equal(recovered, values)
 
 
 @pytest.mark.parametrize('method', METHODS)
@@ -217,4 +306,15 @@ def test_padding_and_invalid_wav(tmp_path):
     path = tmp_path / 'invalid.wav'
     path.write_bytes(b'not a wav')
     with pytest.raises(ValueError):
+        read_wav(path)
+
+
+@pytest.mark.parametrize('channels,width', [(1, 1), (1, 3), (3, 2)])
+def test_unsupported_wav_format(tmp_path, channels, width):
+    import wave
+    path = tmp_path / 'unsupported.wav'
+    with wave.open(str(path), 'wb') as audio:
+        audio.setparams((channels, width, 8000, 0, 'NONE', 'not compressed'))
+        audio.writeframes(bytes(10 * channels * width))
+    with pytest.raises(ValueError, match='16-bit'):
         read_wav(path)

@@ -53,6 +53,7 @@ def waveform_plot(original, restored, rate, destination):
 
 
 def timeline_plot(events, destination):
+    from matplotlib import colormaps
     from matplotlib.figure import Figure
     with PLOT_LOCK:
         figure = Figure(figsize=(10, 3.5), layout='constrained')
@@ -61,14 +62,21 @@ def timeline_plot(events, destination):
         if events:
             origin = min(e['start'] for e in events)
             names = list(dict.fromkeys(e['request_id'] for e in events))
-            colors = {key: f'C{i % 10}' for i, key in enumerate(names)}
+            figure.set_size_inches(11, max(3.5, len(names) * .16))
+            colors = {key: colormaps['turbo'](i / max(1, len(names) - 1)) for i, key in enumerate(names)}
             labeled = set()
             for event in events:
                 key = event['request_id']
                 axis.broken_barh([(event['start'] - origin, event['end'] - event['start'])],
                                 (event['slot'] - .35, .7), facecolors=colors[key],
+                                edgecolors='white', linewidth=.15,
                                 label=key[:8] if key not in labeled else None)
                 labeled.add(key)
+            axis.set_yticks(sorted({e['slot'] for e in events}))
+            if len(events) <= 30:
+                for event in events:
+                    axis.text((event['start'] + event['end']) / 2 - origin, event['slot'],
+                              f"{event['channel']}:{event['block_id']}", ha='center', va='center', fontsize=6)
             axis.legend(loc='upper left', bbox_to_anchor=(1, 1), fontsize=7)
         axis.set(xlabel='Execution time from first block (s)', ylabel='Worker slot', title='Measured block execution')
         figure.savefig(destination, dpi=180)
@@ -120,23 +128,24 @@ def build_demo(server: FastAPI) -> gr.Blocks:
         selected = [files[i % len(files)] for i in range(int(count))]
         ids = []
         start = time.perf_counter()
-        for index, path in enumerate(selected):
-            delay = start + index * float(interval) - time.perf_counter()
-            if delay > 0:
-                threading.Event().wait(delay)  # Real arrival pacing, never synthetic processing time.
-            if float(interval) == 0:
-                ids = pool.submit_batch([dict(source=p, block_size=int(block_size)) for p in selected])
-                break
-            ids.append(pool.submit(path, block_size=int(block_size)))
+        if float(interval) == 0:
+            ids = pool.submit_batch([dict(source=p, block_size=int(block_size)) for p in selected])
         while True:
+            # Advance arrivals while continuing to stream queue/worker status.
+            while len(ids) < len(selected) and time.perf_counter() >= start + len(ids) * float(interval):
+                ids.append(pool.submit(selected[len(ids)], block_size=int(block_size)))
             state = pool.snapshot()
             rows = [row for row in state['requests'] if row['request_id'] in ids]
-            columns = ['request_id', 'arrival', 'pending', 'running', 'completed', 'block_count', 'status', 'response_seconds']
+            origin = min(row['arrival'] for row in rows)
+            columns = ['request_id', 'arrival', 'pending', 'running', 'completed', 'block_count', 'progress_pct', 'status', 'response_seconds']
             table = pd.DataFrame(rows)[columns]
-            finished = all(row['status'] in ('completed', 'failed') for row in rows)
-            elapsed = time.perf_counter() - start
+            table['arrival'] = table['arrival'] - origin
+            table = table.rename(columns={'arrival': 'arrival_offset_seconds'}).round(4)
+            finished = len(ids) == len(selected) and all(row['status'] in ('completed', 'failed') for row in rows)
+            elapsed = ((max(row['completion'] for row in rows) if finished else time.perf_counter()) - origin)
             complete = sum(row['status'] == 'completed' for row in rows)
-            throughput = dict(completed=complete, elapsed_seconds=elapsed, requests_per_second=complete / elapsed)
+            throughput = dict(submitted=len(ids), planned=len(selected), completed=complete,
+                              elapsed_seconds=elapsed, requests_per_second=complete / elapsed if elapsed else 0)
             plot = None
             if finished:
                 plot = timeline_plot([e for e in state['events'] if e['request_id'] in ids],

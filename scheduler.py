@@ -77,6 +77,8 @@ class Scheduler:
         """Change global settings only while idle; leave unchanged settings alone."""
         self._validate(workers, policy)
         with self._condition:
+            if self._closed:
+                raise RuntimeError('Scheduler is closed.')
             if (workers, policy) == (self.workers, self.policy):
                 return
             if self._running or any(r.status in ('queued', 'running') for r in self.requests.values()):
@@ -181,7 +183,17 @@ class Scheduler:
                     event = dict(request_id=request.request_id, slot=slot, block=index,
                                  channel=channel, block_id=block_id, dispatch=time.perf_counter(), status='running')
                     self.events.append(event)
-                    future = self._pool.submit(execute_block, request.operation, arguments)
+                    try:
+                        future = self._pool.submit(execute_block, request.operation, arguments)
+                    except Exception as error:
+                        request.running -= 1
+                        request.status, request.error = 'failed', str(error)
+                        request.completion = time.perf_counter()
+                        request.jobs.clear()
+                        request.results.clear()
+                        event.update(status='failed', end=request.completion, error=str(error))
+                        self._condition.notify_all()
+                        continue
                     self._running[slot] = (future, request.request_id, index, event)
                     future.add_done_callback(self._wake)
                 self._condition.wait(timeout=0.1)
@@ -197,6 +209,7 @@ class Scheduler:
                         source=Path(request.source).name, method=request.metadata['method'],
                         block_count=request.metadata['blocks'], pending=len(request.jobs), running=request.running,
                         completed=request.completed, remaining_samples=request.remaining_samples,
+                        progress_pct=(100 * request.completed / request.metadata['blocks'] if request.metadata['blocks'] else 100.0),
                         estimated_remaining_seconds=request.remaining_samples / 100000,
                         completion=request.completion, status=request.status, error=request.error,
                         response_seconds=(request.completion - request.arrival if request.completion is not None else None),

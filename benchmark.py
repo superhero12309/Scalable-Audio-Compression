@@ -93,6 +93,10 @@ def prepare_dataset(kind: str, quick: bool = False) -> pd.DataFrame:
     data = ROOT / 'data'
     cache = data / 'source_cache'
     cache.mkdir(parents=True, exist_ok=True)
+    if kind == 'public':
+        notice = data / 'ESC-50-LICENSE.txt'
+        if not notice.exists():
+            notice.write_bytes(fetch(f'https://raw.githubusercontent.com/karolpiczak/ESC-50/{ESC_REV}/LICENSE'))
     manifest_path = data / f'{kind}_{"quick" if quick else "full"}_manifest.csv'
     if manifest_path.exists():
         manifest = pd.read_csv(manifest_path)
@@ -182,7 +186,10 @@ def machine_info() -> dict:
 def save_figure(figure, directory: Path, name: str):
     directory.mkdir(parents=True, exist_ok=True)
     figure.savefig(directory / f'{name}.png', dpi=220, bbox_inches='tight')
-    figure.savefig(directory / f'{name}.svg', bbox_inches='tight')
+    svg = directory / f'{name}.svg'
+    figure.savefig(svg, bbox_inches='tight')
+    svg.write_text('\n'.join(line.rstrip() for line in svg.read_text(encoding='utf-8').splitlines()) + '\n',
+                   encoding='utf-8', newline='\n')
     plt.close(figure)
 
 
@@ -197,9 +204,19 @@ def entropy(values) -> tuple[int, float]:
 def warmup(pool: Scheduler, directory: Path):
     source = directory / 'warmup.wav'
     write_wav(source, synthetic_audio('speech', max(.3, pool.workers * 1024 / 44100), 44100, SEED), 44100)
-    request = pool.submit(source, block_size=1024)
-    result = pool.wait(request)
-    pool.wait(pool.submit(result['output'], 'decompress'))
+    warmed_pids = set()
+    # Exercise real blocks until every process has executed work; a very short
+    # first request may otherwise finish while other spawned workers import.
+    for _ in range(100):
+        request = pool.submit(source, block_size=1024)
+        result = pool.wait(request)
+        decoded = pool.wait(pool.submit(result['output'], 'decompress'))
+        warmed_pids.update(e['pid'] for e in pool.snapshot()['events'] if 'pid' in e)
+        Path(result['output']).unlink(missing_ok=True)
+        Path(decoded['output']).unlink(missing_ok=True)
+        if len(warmed_pids) >= pool.workers:
+            return
+    raise RuntimeError('Warm-up did not observe every worker process; no timing was recorded.')
 
 
 def block_seconds(pool, request_id) -> float:
@@ -265,8 +282,8 @@ def codec_experiment(manifest, lossy: bool, repeats: int, quick: bool, out: Path
                                             unique_symbols=unique, entropy_bits_per_symbol=value_entropy))
                 if record == manifest.to_dict('records')[0]:
                     fig, axes = plt.subplots(1, 2, figsize=(10, 3.5), layout='constrained')
-                    axes[0].hist(original[:, 0], bins=80)
-                    axes[1].hist(np.diff(original[:, 0].astype(np.int32)), bins=80)
+                    axes[0].hist(original.ravel(), bins=80)
+                    axes[1].hist(symbols, bins=80)
                     for ax, title in zip(axes, ['PCM values', 'Delta values']):
                         ax.set(xlabel='Symbol value', ylabel='Count', title=title)
                     save_figure(fig, out / 'figures', 'symbol_histogram')
@@ -393,11 +410,17 @@ def plot_results(out: Path):
         fig, ax = plt.subplots(figsize=(7, 4), layout='constrained')
         for label, subset in frame.groupby(group):
             means = subset.groupby(x)[y].mean()
-            ax.plot(means.index, means.values, 'o-', label=str(label))
+            legend = ('Measured' if ideal else f'{label} samples/block' if group == 'block_size'
+                      else f'{label} workers' if group == 'workers' else str(label))
+            ax.plot(means.index, means.values, 'o-', label=legend)
         if ideal:
             values = sorted(frame[x].unique())
             ax.plot(values, values, '--', color='gray', label='Ideal speedup')
         ax.set(xlabel=xlabel, ylabel=ylabel)
+        if x == 'q':
+            ticks = sorted(frame.q.unique())
+            ax.set_xscale('log', base=2)
+            ax.set_xticks(ticks, [str(q) for q in ticks])
         ax.legend()
         ax.grid(alpha=.18)
         save_figure(fig, out / 'figures', name)
@@ -423,7 +446,9 @@ def plot_results(out: Path):
         frame = pd.read_csv(path).replace([np.inf, -np.inf], np.nan)
         for metric, label in [('compression_ratio', 'Compression ratio (WAV/SAC)'), ('mse', 'MSE (PCM units squared)'), ('snr_db', 'SNR (dB)')]:
             lines(frame, 'q', metric, 'method', f'lossy_{metric}', 'Quantization step Q', label)
-        lines(frame.dropna(subset=['snr_db']), 'snr_db', 'compression_ratio', 'method', 'ratio_vs_snr', 'SNR (dB)', 'Compression ratio (WAV/SAC)')
+        quality_means = frame.groupby(['method', 'q'])[['snr_db', 'compression_ratio']].mean().reset_index()
+        lines(quality_means.dropna(subset=['snr_db']), 'snr_db', 'compression_ratio', 'method',
+              'ratio_vs_snr', 'Mean SNR (dB)', 'Mean compression ratio (WAV/SAC)')
     path = out / 'csv' / 'parallel.csv'
     if path.exists():
         frame = pd.read_csv(path)
@@ -462,9 +487,9 @@ def markdown_table(frame: pd.DataFrame) -> str:
 def summarize(out: Path, config: dict):
     paragraphs = ['# Measured experimental results',
                   f'Mode: **{config["mode"]}**. Dataset: **{config["dataset_kind"]}**, {config["file_count"]} files. Repetitions: {config["repeats"]}; separate warm-up excluded.',
-                  'Inputs are prepared derivatives: repeated/cropped digit speech, isolated piano notes, and environmental clips for public data. Synthetic runs are analytic fixtures, not real-world recordings. See manifest for exact provenance. Results do not establish performance on natural long-form music or speech.',
+                  'Inputs are prepared derivatives: repeated/cropped digit speech, isolated piano notes, and environmental clips for public data. Synthetic runs are analytic fixtures, not real-world recordings. See manifest for exact provenance. Results do not establish performance on natural long-form music or speech. Linear interpolation from 8 kHz speech to 44.1 kHz introduces local correlation and can favor delta coding; repeated clips and channel averaging also change symbol distributions. Native-rate and natural continuous recordings are useful follow-up controls.',
                   f'Hardware: {config["machine"]["cpu"]}; {config["machine"]["logical_cores"]} logical cores; RAM {config["machine"]["ram_bytes"]} bytes; {config["machine"]["os"]}; Python {config["machine"]["python"]}.',
-                  'Times use perf_counter. Encoding/decoding seconds include preparation, dispatch, IPC and assembly. Worker seconds sum execution spans only. Response includes preparation and queueing. Parallel warm-ups exclude process startup. MB = 1,000,000 bytes. Error bars are omitted; raw repetitions are retained for variability analysis.']
+                  'Times use perf_counter. Encoding/decoding seconds include preparation, dispatch, IPC and assembly. Worker seconds sum execution spans only. Response includes preparation and queueing, excluding HTTP upload/client download. Parallel warm-ups exclude process startup. MB = 1,000,000 bytes. Error bars are omitted; raw repetitions are retained for variability analysis. Measurements came from this development session, not an otherwise idle isolated host; background activity and thermal effects can affect timings.']
     for name, keys, metrics in [
         ('lossless', ['category', 'method'], ['compression_ratio', 'encoding_seconds', 'decoding_seconds', 'accuracy_pct']),
         ('lossy', ['method', 'q'], ['compression_ratio', 'mse', 'snr_db']),
@@ -480,8 +505,22 @@ def summarize(out: Path, config: dict):
         if name == 'lossless':
             means = frame.groupby('method').compression_ratio.mean()
             paragraphs.append(f'Delta mean CR = {means["delta"]:.4f}; Huffman mean CR = {means["huffman"]:.4f}. All lossless outputs exact: {bool(frame.exact_match.all())}. Frequency table overhead can make SAC larger than WAV; CR below 1 is expansion.')
+            symbols_path = out / 'csv' / 'symbols.csv'
+            if symbols_path.exists():
+                symbols = pd.read_csv(symbols_path)
+                paragraphs.extend(['Observed symbol distributions (means per file, before Huffman):',
+                                   markdown_table(symbols.groupby(['category', 'method'])[['unique_symbols', 'entropy_bits_per_symbol']].mean().reset_index())])
+            frame['metadata_pct'] = 100 * frame.metadata_bytes / frame.compressed_bytes
+            paragraphs.extend(['Metadata as a percentage of complete SAC size:',
+                               markdown_table(frame.groupby(['category', 'method']).metadata_pct.mean().reset_index()),
+                               'Compare symbol entropy with codebook cost: a lower-entropy residual stream can also reduce the number of distinct symbols and hence frequency-table bytes. Global empirical entropy is descriptive; Huffman trees are built per block, so it is not itself the measured packed file size.'])
         if name == 'lossy':
             paragraphs.append('Quantized and quantized-delta reconstructions were compared sample by sample at every Q. They match. CR depends on both transformed symbol distribution and table overhead; delta is not assumed to win.')
+            paired = frame[frame.method == 'quantized'].merge(frame[frame.method == 'quantized_delta'],
+                                                            on=['file_id', 'q', 'repeat'], suffixes=('_plain', '_delta'))
+            wins = int((paired.compression_ratio_delta > paired.compression_ratio_plain).sum())
+            ties = int((paired.compression_ratio_delta == paired.compression_ratio_plain).sum())
+            paragraphs.append(f'Across {len(paired)} paired file/Q/repetition measurements, quantized-delta had higher CR in {wins}, equal CR in {ties}, and lower CR in {len(paired) - wins - ties}. These are dataset-specific observations, not a guarantee.')
         if name == 'parallel':
             means = frame.groupby('workers').execution_seconds.mean()
             paragraphs.append(f'Fastest tested count: {int(means.idxmin())} workers (mean {means.min():.4f} s). Python process overhead, IPC, serialization and serial preparation/assembly limit scaling; measured speedup may be below 1.')
@@ -498,29 +537,47 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--experiment', choices=['lossless', 'lossy', 'parallel', 'scheduling', 'all'], default='all')
     parser.add_argument('--quick', action='store_true', help='Three 0.3 s files and reduced configurations; smoke test only.')
-    parser.add_argument('--dataset', choices=['synthetic', 'public'], default='synthetic')
+    parser.add_argument('--dataset', choices=['synthetic', 'public'], help='Default: synthetic for quick, public for full.')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--manifest', type=Path, help='Use an existing manifest with file paths relative to project root.')
     parser.add_argument('--repeats', type=int, default=3)
-    parser.add_argument('--output', type=Path, default=ROOT / 'results')
+    parser.add_argument('--output', type=Path, help='Default results/, results/quick/, or a separate synthetic-full/public-quick directory.')
     args = parser.parse_args()
     if args.repeats < 3:
         parser.error('Use at least 3 measured repetitions.')
-    manifest = pd.read_csv(args.manifest) if args.manifest else prepare_dataset(args.dataset, args.quick)
+    kind = args.dataset or ('synthetic' if args.quick else 'public')
+    manifest = pd.read_csv(args.manifest) if args.manifest else prepare_dataset(kind, args.quick)
+    if manifest.empty:
+        parser.error('Benchmark manifest must contain at least one audio file.')
     if args.prepare_only:
         print(f'Prepared {len(manifest)} files. WAVs remain outside Git.')
         return
-    out = args.output.resolve()
+    default_output = (ROOT / 'results' / ('quick' if kind == 'synthetic' else 'public-quick') if args.quick else
+                      ROOT / 'results' / 'synthetic-full' if kind == 'synthetic' else ROOT / 'results')
+    out = (args.output or default_output).resolve()
     for directory in ('csv', 'figures', 'work', 'listening'):
         (out / directory).mkdir(parents=True, exist_ok=True)
     config = dict(mode='quick' if args.quick else 'full', experiment=args.experiment,
                   dataset_kind=str(manifest.iloc[0].dataset_kind), file_count=len(manifest),
-                  repeats=args.repeats, machine=machine_info())
+                  repeats=args.repeats, machine=machine_info(),
+                  manifest_sha256=hashlib.sha256(manifest.to_csv(index=False).encode()).hexdigest(),
+                  warmup='Real encode/decode blocks until every worker PID has executed work')
     existing = out / 'config.json'
     if existing.exists():
         previous = json.loads(existing.read_text())
         if (previous['mode'], previous['dataset_kind']) != (config['mode'], config['dataset_kind']):
             parser.error('Output contains another mode/dataset. Select a different --output directory.')
+        if previous['repeats'] != config['repeats']:
+            parser.error('Output uses a different repetition count. Select a different --output directory.')
+        previous_manifest = out / 'manifest.csv'
+        if previous_manifest.exists():
+            old_digest = hashlib.sha256(pd.read_csv(previous_manifest).to_csv(index=False).encode()).hexdigest()
+            if old_digest != config['manifest_sha256']:
+                parser.error('Output contains a different manifest. Select a different --output directory.')
+        config['runs'] = previous.get('runs', [dict(experiment=previous['experiment'], utc_timestamp=previous['machine']['utc_timestamp'])])
+    else:
+        config['runs'] = []
+    config['runs'].append(dict(experiment=args.experiment, utc_timestamp=config['machine']['utc_timestamp']))
     (out / 'config.json').write_text(json.dumps(config, indent=2), encoding='utf-8')
     manifest.to_csv(out / 'manifest.csv', index=False)
     for experiment in (['lossless', 'lossy', 'parallel', 'scheduling'] if args.experiment == 'all' else [args.experiment]):
