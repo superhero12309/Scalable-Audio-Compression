@@ -105,13 +105,18 @@ def test_ui_build():
 
 @pytest.mark.parametrize('method', ['huffman', 'delta', 'quantized_delta'])
 def test_compression_demo_roundtrip_and_downloads(tmp_path, method):
-    from app import compress_audio
+    from app import compress_audio, restore_audio
     source = tmp_path / 'demo.wav'
     values = np.arange(-1000, 1000, dtype=np.int16).reshape(-1, 2)
     write_wav(source, values, 16000)
     with Scheduler(2, output_dir=tmp_path / 'outputs') as pool:
-        audio, packed, download, cards = compress_audio(pool, source, method)
+        packed, cards = compress_audio(pool, source, method)
+        requests = pool.snapshot()['requests']
+        assert len(requests) == 1 and requests[0]['operation'] == 'compress'
+        source.unlink()  # Restore must depend only on SAC, not the uploaded WAV.
+        audio, download, restore_time = restore_audio(pool, packed)
         assert audio == download and Path(packed).read_bytes()[:4] == b'SAC1'
+        assert 'Restore Time:' in restore_time
         recovered, rate = read_wav(download)
         expected = (values.astype(np.int32) // 64 * 64 + 32) if method == 'quantized_delta' else values
         np.testing.assert_array_equal(recovered, expected)
@@ -119,6 +124,8 @@ def test_compression_demo_roundtrip_and_downloads(tmp_path, method):
         assert all(label in cards for label in ['Original Size', 'Compressed Size', 'Compression Ratio', 'Processing Time'])
         with pytest.raises(ValueError, match='upload'):
             compress_audio(pool, None, method)
+        with pytest.raises(ValueError, match='upload'):
+            restore_audio(pool, None)
 
 
 def test_huffman_optimal_example():

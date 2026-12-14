@@ -62,7 +62,7 @@ def metric_cards(values=None):
 
 
 def compress_audio(pool, path, method):
-    """Encode and decode through the same worker pool used by the multi-user demo."""
+    """Compress only; restoring is a separate action on the shared pool."""
     if not path:
         raise ValueError('Hãy upload file WAV PCM16 trước khi nén.')
     if method not in {value for _, value in DEMO_METHODS}:
@@ -70,13 +70,21 @@ def compress_audio(pool, path, method):
     started = time.perf_counter()
     encoded = pool.wait(pool.submit(path, method=method,
                                     q=64 if method == 'quantized_delta' else 1))
-    decoded = pool.wait(pool.submit(encoded['output'], 'decompress'))
     elapsed = time.perf_counter() - started
     original_size = Path(path).stat().st_size
     compressed_size = Path(encoded['output']).stat().st_size
     cards = metric_cards([f'{original_size / 1e6:.3f} MB', f'{compressed_size / 1e6:.3f} MB',
                           f'{original_size / compressed_size:.2f}×', f'{elapsed:.3f} s'])
-    return decoded['output'], encoded['output'], decoded['output'], cards
+    return encoded['output'], cards
+
+
+def restore_audio(pool, path):
+    """Restore a SAC container without needing the original WAV or method."""
+    if not path:
+        raise ValueError('Hãy upload file SAC hoặc nén một WAV trước khi restore.')
+    started = time.perf_counter()
+    decoded = pool.wait(pool.submit(path, 'decompress'))
+    return decoded['output'], decoded['output'], f'Restore Time: **{time.perf_counter() - started:.3f} s**'
 
 
 def build_demo(server: FastAPI) -> gr.Blocks:
@@ -85,34 +93,48 @@ def build_demo(server: FastAPI) -> gr.Blocks:
                 '<h1>Scalable Audio Compression</h1>'
                 '<p>Nén âm thanh theo block. Khám phá cách nhiều user chia sẻ một Worker Pool.</p></div>')
         with gr.Tab('Audio Compression'):
-            gr.Markdown('### Nén, khôi phục & nghe thử\nUpload WAV, chọn thuật toán rồi nhấn nén.')
             with gr.Row(equal_height=True):
-                with gr.Column(scale=1, min_width=280):
+                with gr.Column(min_width=280):
+                    gr.Markdown('### 1 · Compression\nWAV → SAC')
                     upload = gr.File(label='Upload audio · WAV PCM16', file_types=['.wav'], type='filepath', height=130)
                     method = gr.Dropdown(DEMO_METHODS, value='delta', label='Thuật toán')
                     gr.Markdown('Hai chế độ lossless giữ nguyên mẫu âm thanh. Chế độ lossy dùng Q = 64.')
-                    run = gr.Button('Compress & Decompress', variant='primary')
-                with gr.Column(scale=2):
                     original = gr.Audio(label='Original Audio', type='filepath', interactive=False, buttons=[])
+                    run = gr.Button('Compress', variant='primary')
+                    packed = gr.File(label='Download compressed · SAC', interactive=False, height=90)
+                with gr.Column(min_width=280):
+                    gr.Markdown('### 2 · Restore\nSAC → WAV')
+                    sac = gr.File(label='Upload SAC · hoặc dùng file vừa nén', file_types=['.sac'],
+                                  type='filepath', height=130)
+                    gr.Markdown('Thuật toán được đọc từ file SAC. Nhấn Restore để khôi phục âm thanh.')
+                    restore_button = gr.Button('Restore', variant='primary')
                     restored = gr.Audio(label='Restored Audio', type='filepath', interactive=False, buttons=[])
+                    decoded = gr.File(label='Download restored · WAV', interactive=False, height=90)
+                    restore_time = gr.Markdown()
             cards = gr.HTML(metric_cards())
-            with gr.Row():
-                packed = gr.File(label='Download compressed · SAC', interactive=False, height=90)
-                decoded = gr.File(label='Download restored · WAV', interactive=False, height=90)
-            gr.Markdown('Processing Time gồm nén và giải nén. Compression Ratio = WAV / SAC; nhỏ hơn 1× nghĩa là file nén lớn hơn file gốc.')
+            gr.Markdown('Processing Time đo riêng bước nén. Compression Ratio = WAV / SAC; nhỏ hơn 1× nghĩa là file nén lớn hơn file gốc.')
 
             def preview(path):
-                # Clear previous outputs whenever the input changes.
-                return path, None, None, None, metric_cards()
+                return path, None, metric_cards()
 
             def compress(path, method):
                 try:
-                    return compress_audio(server.state.scheduler, path, method)
+                    packed, cards = compress_audio(server.state.scheduler, path, method)
+                    return packed, cards, packed
                 except (ValueError, OSError, TimeoutError) as error:
                     raise gr.Error(str(error)) from error
 
-            upload.change(preview, upload, [original, restored, packed, decoded, cards], queue=False)
-            run.click(compress, [upload, method], [restored, packed, decoded, cards],
+            def restore(path):
+                try:
+                    return restore_audio(server.state.scheduler, path)
+                except (ValueError, OSError, TimeoutError) as error:
+                    raise gr.Error(str(error)) from error
+
+            upload.change(preview, upload, [original, packed, cards], queue=False)
+            sac.change(lambda: (None, None, ''), outputs=[restored, decoded, restore_time], queue=False)
+            run.click(compress, [upload, method], [packed, cards, sac],
+                      concurrency_limit=1, concurrency_id='demo_processing')
+            restore_button.click(restore, sac, [restored, decoded, restore_time],
                       concurrency_limit=1, concurrency_id='demo_processing')
         build_multiuser_tab(server)
         demo.load(fn=None, js='''() => {

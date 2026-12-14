@@ -23,7 +23,8 @@ Nếu đã có dataset cục bộ, bỏ qua `python dataset.py`. Dataset chưa c
 
 1. Upload **WAV PCM signed 16-bit, mono hoặc stereo**.
 2. Chọn **Huffman**, **Delta + Huffman**, hoặc **Quantized Delta + Huffman**.
-3. Nhấn **Compress & Decompress**; nghe Original Audio và Restored Audio, tải SAC hoặc WAV khôi phục.
+3. Ở phần **Compression**, nhấn **Compress** để nén, nghe Original Audio và tải SAC. Bước này chỉ nén, không tự giải nén.
+4. Ở phần **Restore**, dùng SAC vừa nén được điền sẵn hoặc upload SAC đã lưu, rồi nhấn **Restore**. Nghe Restored Audio và tải WAV khôi phục; không cần WAV gốc hoặc chọn lại thuật toán.
 
 Hai phương pháp đầu giữ nguyên mẫu PCM. Phương pháp lượng tử hóa dùng **Q = 64**, có mất mát. Block size mặc định **16.384 mẫu/kênh**. Engine vẫn hỗ trợ phương pháp `quantized` cho API và benchmark; giao diện chỉ đưa ra ba lựa chọn cần thiết.
 
@@ -32,7 +33,9 @@ Hai phương pháp đầu giữ nguyên mẫu PCM. Phương pháp lượng tử 
 | Original Size | Dung lượng toàn bộ WAV đầu vào, MB = 1.000.000 byte |
 | Compressed Size | Dung lượng toàn bộ SAC, gồm header, codebook và payload |
 | Compression Ratio | Byte WAV / byte SAC; dưới 1× nghĩa là tăng dung lượng |
-| Processing Time | Thời gian nén và giải nén, gồm chuẩn bị, chờ, IPC và ghép file |
+| Processing Time | Thời gian riêng bước nén, gồm chuẩn bị, chờ, IPC và ghép SAC |
+
+Phần Restore hiển thị **Restore Time** riêng sau khi giải nén. Hai phần dùng chung Worker Pool và chạy theo hai thao tác độc lập.
 
 Giữ nguyên sample rate, số frame và số kênh. Lossless bảo toàn PCM; các chunk metadata phụ của WAV có thể không được giữ.
 
@@ -63,7 +66,7 @@ Các mốc dùng `perf_counter`; số liệu không gồm warm-up, vẽ biểu �
 
 FCFS ưu tiên request đến trước. SRPT xấp xỉ thời gian còn lại bằng **số mẫu chưa hoàn tất**, gồm cả block đang chạy; chỉ đổi ưu tiên tại ranh giới block. SRPT có thể giảm latency cho file ngắn nhưng không đảm bảo tăng throughput, và có thể khiến file dài chờ lâu hơn. Tải máy và thứ tự hai lượt ảnh hưởng số đo; demo không thay thế benchmark lặp nhiều lần.
 
-Hai nút xử lý của hai tab được tuần tự hóa trong cùng nhóm Gradio để tránh đổi cấu hình pool khi demo khác đang chạy. API vẫn dùng chung pool; tránh gửi request API trong lúc trình bày so sánh.
+Các nút xử lý của hai tab được tuần tự hóa trong cùng nhóm Gradio để tránh đổi cấu hình pool khi demo khác đang chạy. API vẫn dùng chung pool; tránh gửi request API trong lúc trình bày so sánh.
 
 ## Dataset MUSAN
 
