@@ -3,6 +3,32 @@ import numpy as np
 import pytest
 
 from codec import read_wav, write_wav, huffman_encode, huffman_decode
+from codec import transform, inverse_transform, quality_metrics, METHODS, QUANTIZATION_STEPS
+
+
+@pytest.mark.parametrize('method', METHODS)
+@pytest.mark.parametrize('q', QUANTIZATION_STEPS)
+def test_transforms(method, q):
+    if method in METHODS[:2] and q != 1:
+        with pytest.raises(ValueError):
+            transform(np.array([1]), method, q)
+        return
+    values = np.r_[-32768, 32767, -32768, -1, 0, 1,
+                   np.random.default_rng(232).integers(-32768, 32768, 1300)].astype(np.int16)
+    initial, symbols = transform(values, method, q)
+    f, b, p = huffman_encode(symbols)
+    recovered = inverse_transform(initial, huffman_decode(f, b, p, len(symbols)), method, q, len(values))
+    expected = values if q == 1 else (values.astype(np.int32) // q * q + q // 2).astype(np.int16)
+    np.testing.assert_array_equal(recovered, expected)
+
+
+def test_metrics():
+    x = np.array([-32768, 32767], dtype=np.int16)
+    assert quality_metrics(x, x)['snr_db'] == float('inf')
+    assert quality_metrics(x, -x.astype(np.int32))['mse'] > 1e9
+    assert np.isnan(quality_metrics(np.zeros(2), np.zeros(2))['snr_db'])
+    assert quality_metrics(np.zeros(2), np.ones(2))['snr_db'] == float('-inf')
+    assert quality_metrics(np.array([]), np.array([]))['accuracy_pct'] == 100
 
 
 @pytest.mark.parametrize('values', [[], [7], [0]*50, [-32768, 32767, -1, 0],

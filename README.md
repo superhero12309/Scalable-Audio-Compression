@@ -31,3 +31,14 @@ Unsupported or truncated WAVs fail clearly. Huffman uses a sorted frequency
 heap with serial tie breakers, iterative tree traversal, integer codes and
 MSB-first packed bytes. A single symbol uses code 0 of length 1. The decoder
 checks symbol counts, frequencies, valid bits and zero padding. Nine tests pass.
+
+## Compression methods and metrics (phase 3)
+
+All four methods share one Huffman implementation. `delta` stores the first
+sample then int32 differences. `quantized` uses floor division (including
+negative PCM); reconstruction is `Q*q + Q//2`. `quantized_delta` differences
+quantized symbols, preventing accumulated error. Q=1 is exact for every method.
+Supported Q: 1, 4, 16, 64, 256, 1024, 4096, 8192. Lossless modes require Q=1.
+Quality metrics use float64; exact nonzero signals have infinite SNR, silent
+exact reconstruction has undefined/NaN SNR, and erroneous silence has -inf SNR.
+Empty PCM has MSE 0 and accuracy 100%. 42 tests pass.

@@ -8,6 +8,64 @@ import wave
 
 import numpy as np
 
+METHODS = ('huffman', 'delta', 'quantized', 'quantized_delta')
+QUANTIZATION_STEPS = (1, 4, 16, 64, 256, 1024, 4096, 8192)
+BLOCK_SIZES = (1024, 4096, 16384, 65536)
+
+
+def validate_parameters(method: str, q: int, block_size: int) -> None:
+    if method not in METHODS:
+        raise ValueError(f'Method must be one of {METHODS}.')
+    if q not in QUANTIZATION_STEPS or (method in METHODS[:2] and q != 1):
+        raise ValueError('Invalid Q; lossless methods require Q=1.')
+    if block_size not in BLOCK_SIZES:
+        raise ValueError(f'Block size must be one of {BLOCK_SIZES}.')
+
+
+def transform(samples: np.ndarray, method: str, q: int) -> tuple[int, np.ndarray]:
+    """Quantize before differencing, using int32 to avoid PCM16 overflow."""
+    validate_parameters(method, q, 1024)
+    values = np.asarray(samples, dtype=np.int32)
+    if method.startswith('quantized'):
+        values = values // q
+    if method in ('delta', 'quantized_delta'):
+        return (int(values[0]), np.diff(values)) if len(values) else (0, values)
+    return 0, values
+
+
+def inverse_transform(initial: int, symbols: np.ndarray, method: str,
+                      q: int, count: int) -> np.ndarray:
+    """Restore one channel block; clip only the dequantized reconstruction."""
+    validate_parameters(method, q, 1024)
+    values = np.asarray(symbols, dtype=np.int64)
+    if method in ('delta', 'quantized_delta') and count:
+        values = np.r_[initial, initial + np.cumsum(values)]
+    if len(values) != count:
+        raise ValueError('Invalid reconstructed sample count.')
+    lower, upper = (-32768 // q, 32767 // q) if method.startswith('quantized') else (-32768, 32767)
+    if np.any(values < lower) or np.any(values > upper):
+        raise ValueError('Decoded samples outside the valid PCM/quantized range.')
+    if method.startswith('quantized'):
+        values = values * q + q // 2
+    return np.clip(values, -32768, 32767).astype(np.int16)
+
+
+def quality_metrics(original: np.ndarray, recovered: np.ndarray) -> dict:
+    """PCM quality in float64; silence with zero error has undefined (NaN) SNR."""
+    if original.shape != recovered.shape:
+        raise ValueError('Audio shapes must match.')
+    if not original.size:
+        return dict(mse=0.0, snr_db=float('nan'), accuracy_pct=100.0, exact_match=True)
+    signal = original.astype(np.float64)
+    error = signal - recovered.astype(np.float64)
+    mse = float(np.mean(error ** 2))
+    power = float(np.mean(signal ** 2))
+    snr = (10 * np.log10(power / mse) if mse and power else
+           float('inf') if power else float('-inf') if mse else float('nan'))
+    return dict(mse=mse, snr_db=float(snr),
+                accuracy_pct=float(np.mean(original == recovered) * 100),
+                exact_match=bool(np.array_equal(original, recovered)))
+
 
 def read_wav(path: str | Path) -> tuple[np.ndarray, int]:
     """Read PCM16 WAV as (frames, channels), preserving the sampling rate."""
