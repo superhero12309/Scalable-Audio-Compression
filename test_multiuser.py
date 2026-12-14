@@ -9,14 +9,16 @@ from multiuser import make_workload, run_multiuser, request_metrics
 from scheduler import Scheduler
 
 
-def test_workload_maps_one_request_per_user_and_rejects_missing_input(tmp_path):
+def test_workload_maps_one_request_per_user_and_rejects_missing_input(tmp_path, monkeypatch):
+    import multiuser
     path = tmp_path / 'sample.wav'
     write_wav(path, np.arange(100, dtype=np.int16)[:, None], 8000)
-    assert make_workload([str(path)], [], 3) == [path] * 3
+    monkeypatch.setattr(multiuser, 'dataset_choices', lambda: ([('Sample', str(path))], []))
+    assert make_workload([str(path)], 3) == [path] * 3
     with pytest.raises(ValueError):
-        make_workload([], [], 2)
+        make_workload([], 2)
     with pytest.raises(ValueError):
-        make_workload([], ['../../outside.wav'], 2)
+        make_workload(['../../outside.wav'], 2)
 
 
 @pytest.mark.parametrize('policy,expected', [('FCFS', 0), ('SRPT', 1)])
@@ -46,35 +48,39 @@ def test_queue_snapshot_matches_real_dispatch_priority(tmp_path, monkeypatch, po
                 pool.requests[key].status = 'failed'
 
 
-def test_metrics_use_unrounded_real_timestamps_and_input_bytes(tmp_path):
-    path = tmp_path / 'bytes.bin'
-    path.write_bytes(b'x' * 200)
+def test_metrics_use_unrounded_real_timestamps():
     rows = [dict(status='completed', completion=14., response_seconds=2.),
             dict(status='completed', completion=12., response_seconds=4.)]
-    metrics = request_metrics(rows, 10., [path, path])
-    assert metrics['Tổng thời gian (s)'] == 4
-    assert metrics['Thông lượng (MB/s)'] == pytest.approx(.0001)
-    assert metrics['Latency TB (s)'] == 3
-    assert metrics['P95 latency (s)'] == pytest.approx(3.9)
+    metrics = request_metrics(rows, 10.)
+    assert metrics['Total Execution Time (s)'] == 4
+    assert metrics['Throughput (requests/s)'] == .5
+    assert metrics['Average Request Latency (s)'] == 3
 
 
-@pytest.mark.parametrize('method,q', [('delta', 1), ('quantized_delta', 64)])
-def test_multiuser_compare_real_pool_same_workload_and_valid_outputs(tmp_path, method, q):
+def test_multiuser_compare_real_pool_same_workload_and_valid_outputs(tmp_path):
     paths = []
     for index, size in enumerate((16001, 2049)):
         path = tmp_path / f'file_{index}.wav'
         write_wav(path, np.random.default_rng(index).integers(-1000, 1000, (size, 2), dtype=np.int16), 8000)
         paths.append(str(path))
     with Scheduler(2, output_dir=tmp_path / 'out') as pool:
-        updates = list(run_multiuser(pool, paths, [], 3, 2, 1024, method, q, 'SRPT', compare=True))
-        _, dashboard, metrics, fcfs, srpt, downloads = updates[-1]
+        updates = list(run_multiuser(pool, paths + paths[:1], 2))
+        _, dashboard, metrics, fcfs, srpt, chart = updates[-1]
         assert metrics.Scheduler.tolist() == ['FCFS', 'SRPT']
-        assert all(Path(p).is_file() for p in (fcfs, srpt, *downloads))
-        assert len(downloads) == 6
+        assert all(Path(p).is_file() for p in (fcfs, srpt))
+        lines = chart.axes[0].lines
+        assert [line.get_label() for line in lines] == ['FCFS', 'SRPT']
+        assert all(list(line.get_ydata()) == [0, 1, 2, 3] for line in lines)
         requests = [r for r in pool.snapshot()['requests'] if r['source'].startswith('file_')]
         assert len(requests) == 6
         assert [r['source'] for r in requests[:3]] == [r['source'] for r in requests[3:]]
         assert all(r['completed'] == r['block_count'] and r['status'] == 'completed' for r in requests)
+        for index, (line, batch) in enumerate(zip(lines, (requests[:3], requests[3:]))):
+            # Plot and metrics must agree with actual completion timestamps.
+            assert line.get_xdata()[-1] == pytest.approx(
+                metrics.loc[index, 'Total Execution Time (s)'], abs=.0001)
+            completions = sorted(row['completion'] for row in batch)
+            np.testing.assert_allclose(np.diff(line.get_xdata()[1:]), np.diff(completions))
         assert 'User 3' in dashboard and '/api/requests/' in dashboard
         assert any('block chờ' in update[1] for update in updates if update[1])
         for request, source in zip(requests, (paths + paths[:1]) * 2):
@@ -83,8 +89,5 @@ def test_multiuser_compare_real_pool_same_workload_and_valid_outputs(tmp_path, m
             original, rate = read_wav(source)
             decoded, decoded_rate = read_wav(restored)
             assert decoded_rate == rate and decoded.shape == original.shape
-            if method == 'delta':
-                np.testing.assert_array_equal(decoded, original)
-            else:
-                np.testing.assert_array_equal(decoded, (original.astype(np.int32) // q) * q + q // 2)
+            np.testing.assert_array_equal(decoded, original)
         assert {e['pid'] for e in pool.snapshot()['events']}  # Real worker processes.

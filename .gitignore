@@ -6,13 +6,8 @@ __pycache__/
 *.WAV
 *.sac
 *.part
-data/**/*.wav
 data/**/*.zip
 outputs/*
-!outputs/.gitkeep
 *.tmp
-data/source_cache/
 results/**/work/
 results/**/listening/
-results/work/
-results/listening/

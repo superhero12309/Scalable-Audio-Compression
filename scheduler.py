@@ -211,7 +211,6 @@ class Scheduler:
                         block_count=request.metadata['blocks'], pending=len(request.jobs), running=request.running,
                         completed=request.completed, remaining_samples=request.remaining_samples,
                         progress_pct=(100 * request.completed / request.metadata['blocks'] if request.metadata['blocks'] else 100.0),
-                        estimated_remaining_seconds=request.remaining_samples / 100000,
                         completion=request.completion, status=request.status, error=request.error,
                         response_seconds=(request.completion - request.arrival if request.completion is not None else None),
                         output=request.output if request.status == 'completed' else None, **request.stats)

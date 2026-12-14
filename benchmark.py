@@ -20,13 +20,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from codec import (read_wav, write_wav, quality_metrics, BLOCK_SIZES,
-                   transform, read_compressed, BLOCK_HEADER)
+from codec import read_wav, write_wav, quality_metrics, BLOCK_SIZES, transform
 from scheduler import Scheduler
+from dataset import prepare_dataset
 
 ROOT = Path(__file__).resolve().parent
 SEED = 232
-from dataset import prepare_dataset as prepare_musan
 
 
 def synthetic_audio(category: str, seconds: float, rate: int, seed: int) -> np.ndarray:
@@ -42,10 +41,6 @@ def synthetic_audio(category: str, seconds: float, rate: int, seed: int) -> np.n
     else:
         signal = .2 * rng.normal(size=len(t)) + .3 * np.sin(2 * np.pi * 47 * t)
     return np.clip(signal * 18000, -32768, 32767).astype(np.int16)[:, None]
-
-
-def prepare_dataset(kind='musan', quick=False):
-    return prepare_musan()
 
 
 def scheduling_workload(manifest):
@@ -190,8 +185,16 @@ def codec_experiment(manifest, lossy: bool, repeats: int, quick: bool, out: Path
                                          encoding_response_seconds=encoded['response_seconds'], decoding_response_seconds=decoded['response_seconds'], **metrics))
                         if lossy and repeat == 0 and record == manifest.to_dict('records')[0] and method == methods[0]:
                             write_wav(out / 'listening' / f'q{q}.wav', restored, rate)
-                            from app import waveform_plot
-                            waveform_plot(original, restored, rate, out / 'figures' / f'waveform_q{q}.png')
+                            fig, ax = plt.subplots(figsize=(10, 3.5), layout='constrained')
+                            step = max(1, len(original) // 8000)
+                            times = np.arange(0, len(original), step) / rate
+                            for channel in range(original.shape[1]):
+                                ax.plot(times, original[::step, channel], alpha=.5, label=f'Original {channel + 1}')
+                                ax.plot(times, restored[::step, channel], alpha=.65, linewidth=.7,
+                                        label=f'Restored {channel + 1}')
+                            ax.set(xlabel='Time (s)', ylabel='PCM amplitude')
+                            ax.legend(loc='upper right')
+                            save_figure(fig, out / 'figures', f'waveform_q{q}')
                         Path(encoded['output']).unlink(missing_ok=True)
                         Path(decoded['output']).unlink(missing_ok=True)
             if not lossy:
@@ -312,9 +315,13 @@ def scheduling_experiment(manifest, repeats, quick, out):
                             if event['request_id'] in ids:
                                 events.append(dict(**common, **event))
                         if count == max(counts) and repeat == 0:
-                            from app import timeline_plot
-                            timeline_plot([e for e in pool.snapshot()['events'] if e['request_id'] in ids],
-                                          out / 'figures' / f'gantt_{policy}_{arrival_kind}.png')
+                            from multiuser import timeline_plot, user_color
+                            measured_events = pool.snapshot(ids)['events']
+                            for event in measured_events:
+                                index = ids.index(event['request_id'])
+                                event.update(request_order=index, user_color=user_color(index))
+                            timeline_plot(measured_events, out / 'figures' / f'gantt_{policy}_{arrival_kind}.png',
+                                          min(s['arrival'] for s in statuses), workers, makespan)
                 print(f'Scheduling: {count}, {arrival_kind}, {policy}', flush=True)
     pd.DataFrame(aggregate).to_csv(out / 'csv' / 'scheduling.csv', index=False)
     pd.DataFrame(per_request).to_csv(out / 'csv' / 'requests.csv', index=False)
@@ -459,7 +466,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--experiment', choices=['lossless', 'lossy', 'parallel', 'scheduling', 'all'], default='all')
     parser.add_argument('--quick', action='store_true', help='Ít cấu hình và file hơn; vẫn giữ nguyên thời lượng WAV.')
-    parser.add_argument('--dataset', choices=['musan'], default='musan', help='MUSAN gốc, giữ nguyên WAV.')
     parser.add_argument('--prepare-only', action='store_true')
     parser.add_argument('--manifest', type=Path, help='Manifest có đường dẫn WAV tính từ gốc dự án.')
     parser.add_argument('--repeats', type=int, default=3)
@@ -467,8 +473,7 @@ def main():
     args = parser.parse_args()
     if args.repeats < 3:
         parser.error('Use at least 3 measured repetitions.')
-    kind = 'musan'
-    manifest = pd.read_csv(args.manifest) if args.manifest else prepare_dataset(kind, args.quick)
+    manifest = pd.read_csv(args.manifest) if args.manifest else prepare_dataset()
     if manifest.empty:
         parser.error('Benchmark manifest must contain at least one audio file.')
     if args.prepare_only:

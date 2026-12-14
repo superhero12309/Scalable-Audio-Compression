@@ -10,20 +10,24 @@ import gradio as gr
 import numpy as np
 import pandas as pd
 
-from codec import METHODS, BLOCK_SIZES, QUANTIZATION_STEPS
 from dataset import wav_info
 
 ROOT = Path(__file__).resolve().parent
-METRICS = ['Scheduler', 'Tổng thời gian (s)', 'Thông lượng (MB/s)', 'Latency TB (s)', 'P95 latency (s)']
-STYLE = '''<style>
+PLOT_LOCK = threading.Lock()
+METRICS = ['Scheduler', 'Throughput (requests/s)', 'Average Request Latency (s)', 'Total Execution Time (s)']
+MULTIUSER_CSS = '''
 .mu-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
-.mu-panel{padding:16px;border:1px solid #94a3b844;border-radius:12px;min-width:0;max-height:440px;overflow:auto}
+.mu-panel{padding:16px;background:white;border:1px solid #dfe7ee;border-radius:14px;min-width:0;max-height:440px;overflow:auto;color:#172b42}
 .mu-panel h3{font-size:16px;margin:0 0 12px}.mu-item{padding:8px;margin:6px 0;border-radius:8px;background:#64748b0d;overflow-wrap:anywhere}
 .mu-badge{display:inline-block;color:white!important;border-radius:6px;padding:2px 7px;font-weight:600;font-size:12px}
+.comparison-wrap{overflow-x:auto;background:white;border:1px solid #dfe7ee;border-radius:14px}
+.comparison-table{width:100%;border-collapse:collapse;font-size:14px;color:#172b42}
+.comparison-table th,.comparison-table td{padding:16px;text-align:left;white-space:nowrap;border:0;border-bottom:1px solid #eef2f6}
+.comparison-table th{background:#edf6f3;font-size:12px;color:#42635d}
 .mu-file{font-size:12px;opacity:.8;margin-top:5px}.mu-bar{height:7px;background:#94a3b833;border-radius:5px;margin:7px 0;overflow:hidden}
 @media(max-width:900px){.mu-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:500px){.mu-grid{grid-template-columns:1fr}}
-</style>'''
+'''
 
 
 def user_color(index):
@@ -45,18 +49,20 @@ def dataset_choices():
     if not long.empty and not short.empty:
         # One naturally long recording, then three naturally short recordings.
         preset = [long.iloc[-1].file_path] + short.tail(3).file_path.tolist()
+    elif not frame.empty:
+        preset = list(dict.fromkeys([frame.iloc[0].file_path] + frame.tail(3).file_path.tolist()))
     return choices, preset
 
 
-def make_workload(uploads, dataset_files, users):
+def make_workload(dataset_files, users):
     if not 1 <= int(users) <= 32:
         raise ValueError('Chọn từ 1 đến 32 user.')
     available = {value for _, value in dataset_choices()[0]}
     if any(path not in available for path in (dataset_files or [])):
         raise ValueError('File dataset không có sẵn trên máy. Chạy python dataset.py.')
-    paths = [Path(p) for p in (uploads or [])] + [ROOT / p for p in (dataset_files or [])]
+    paths = [ROOT / p for p in (dataset_files or [])]
     if not paths:
-        raise ValueError('Upload WAV hoặc chọn file MUSAN trước khi chạy.')
+        raise ValueError('Hãy chọn file MUSAN trước khi chạy.')
     for path in paths:
         info = wav_info(str(path))
         if info['bit_depth'] != 16 or info['channels'] not in (1, 2):
@@ -82,7 +88,7 @@ def live_dashboard(state, ids, paths):
     progress, completed = '', ''
     for row in state['requests']:
         key = row['request_id']
-        name = escape(paths[owners[key]].name)
+        name = escape(Path(paths[owners[key]]).name)
         status = {'queued': 'Đang chờ', 'running': 'Đang xử lý', 'completed': 'Hoàn tất', 'failed': 'Lỗi'}[row['status']]
         progress += item(f'{badge(key)} <span class="mu-file">{status}</span>'
                          f'<div class="mu-file">{name}</div>'
@@ -95,29 +101,66 @@ def live_dashboard(state, ids, paths):
             completed += item(f'{badge(key)} · Lỗi: {escape(row["error"] or "Không rõ lỗi")}')
     panels = [('1 · Hàng đợi', queue), ('2 · Worker đang xử lý', workers),
               ('3 · Tiến độ từng user', progress), ('4 · Hoàn tất', completed or 'Chưa có file hoàn tất.')]
-    return STYLE + '<div class="mu-grid">' + ''.join(
+    return '<div class="mu-grid">' + ''.join(
         f'<section class="mu-panel"><h3>{title}</h3>{body}</section>' for title, body in panels) + '</div>'
 
 
-def request_metrics(rows, started, paths):
+def request_metrics(rows, started):
     if any(row['status'] != 'completed' for row in rows):
         raise ValueError('Có request thất bại; không đưa lượt này vào bảng so sánh.')
     elapsed = max(row['completion'] for row in rows) - started
     latencies = [row['response_seconds'] for row in rows]
-    return dict(zip(METRICS[1:], [elapsed, sum(p.stat().st_size for p in paths) / 1e6 / elapsed,
-                                         float(np.mean(latencies)), float(np.percentile(latencies, 95))]))
+    return dict(zip(METRICS[1:], [len(rows) / elapsed, float(np.mean(latencies)), elapsed]))
 
 
-def run_multiuser(pool, uploads, dataset_files, users, workers, block_size, method, q, policy, compare=False):
+def timeline_plot(events, destination, origin, workers, duration):
+    """One rectangle per measured block; both policies use the same time scale."""
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Patch
+    with PLOT_LOCK:
+        figure = Figure(figsize=(7, 3.2), layout='constrained', facecolor='white')
+        axis = figure.subplots()
+        for event in events:
+            axis.broken_barh([(event['start'] - origin, event['end'] - event['start'])],
+                             (event['slot'] - .32, .64), facecolors=event['user_color'])
+        owners = {e['request_order']: e['user_color'] for e in events}
+        axis.legend(handles=[Patch(color=color, label=f'User {i + 1}') for i, color in sorted(owners.items())],
+                    loc='upper center', bbox_to_anchor=(.5, 1.25), ncol=min(4, len(owners)), fontsize=8)
+        axis.set(yticks=list(range(workers)), yticklabels=[f'Worker {i + 1}' for i in range(workers)],
+                 xlabel='Time (s)', xlim=(0, max(duration, .001)), ylim=(-.7, workers - .3))
+        axis.spines[['top', 'right']].set_visible(False)
+        axis.grid(axis='x', alpha=.12)
+        figure.savefig(destination, dpi=150)
+    return str(destination)
+
+
+def completion_plot(runs):
+    """Step only at actual request completion times, including final assembly."""
+    from matplotlib.figure import Figure
+    with PLOT_LOCK:
+        figure = Figure(figsize=(10, 2.8), layout='constrained', facecolor='white')
+        axis = figure.subplots()
+        for policy, run in runs.items():
+            times = sorted(row['completion'] - run['started'] for row in run['rows'])
+            axis.step([0, *times], list(range(len(times) + 1)), where='post', label=policy,
+                      color='#11796c' if policy == 'SRPT' else '#637ca8', linewidth=2)
+        axis.set(xlabel='Time (s)', ylabel='Completed requests', xlim=(0, None))
+        from matplotlib.ticker import MaxNLocator
+        axis.yaxis.set_major_locator(MaxNLocator(integer=True))
+        axis.spines[['top', 'right']].set_visible(False)
+        axis.grid(alpha=.12)
+        if runs:
+            axis.legend(loc='lower right')
+    return figure
+
+
+def run_multiuser(pool, paths, workers):
     """Stream real snapshots; one atomic burst and one request per user per policy."""
-    from app import timeline_plot
     from benchmark import warmup
-    paths = make_workload(uploads, dataset_files, users)
-    q = int(q) if method.startswith('quantized') else 1
-    specifications = [dict(source=path, method=method, q=q, block_size=int(block_size)) for path in paths]
-    metrics, timelines, downloads = [], {}, []
-    for current in ('FCFS', 'SRPT') if compare else (policy,):
-        yield f'**{current}: chuẩn bị CPU** · Mỗi user gửi một file; file được lặp theo thứ tự nếu số user lớn hơn số file.', '', pd.DataFrame(metrics, columns=METRICS), timelines.get('FCFS'), timelines.get('SRPT'), downloads.copy()
+    specifications = [dict(source=path, method='delta', q=1, block_size=16384) for path in paths]
+    metrics, timelines, runs = [], {}, {}
+    for current in ('FCFS', 'SRPT'):
+        yield f'**{current}: chuẩn bị CPU** · Mỗi user gửi một file.', '', pd.DataFrame(metrics, columns=METRICS), timelines.get('FCFS'), timelines.get('SRPT'), completion_plot(runs)
         pool.configure(int(workers), current)
         # Warm up the actual shared pool; process startup is outside measurements.
         warmup(pool, pool.output_dir)
@@ -127,61 +170,61 @@ def run_multiuser(pool, uploads, dataset_files, users, workers, block_size, meth
             state = pool.snapshot(ids, include_queue=True)
             rows = state['requests']
             finished = all(row['status'] in ('completed', 'failed') for row in rows)
-            downloads = list(dict.fromkeys(downloads + [r['output'] for r in rows if r['status'] == 'completed']))
             dashboard = live_dashboard(state, ids, paths)
-            yield f'**{current}** · {sum(r["status"] == "completed" for r in rows)}/{len(ids)} user đã có file SAC.', dashboard, pd.DataFrame(metrics, columns=METRICS), timelines.get('FCFS'), timelines.get('SRPT'), downloads.copy()
+            yield f'**Đang chạy {current}** · {sum(r["status"] == "completed" for r in rows)}/{len(ids)} file hoàn tất.', dashboard, pd.DataFrame(metrics, columns=METRICS), timelines.get('FCFS'), timelines.get('SRPT'), gr.skip()
             if finished:
                 break
             threading.Event().wait(.2)  # Refresh UI; never delay worker processing.
-        measured = request_metrics(rows, started, paths)
+        measured = request_metrics(rows, started)
         metrics.append({'Scheduler': current, **measured})
         for event in state['events']:
             index = ids.index(event['request_id'])
-            event.update(request_order=index, request_label=f'User {index + 1}', user_color=user_color(index))
-        plot = pool.output_dir / f'multiuser_{current}_{uuid.uuid4().hex}.png'
-        timelines[current] = timeline_plot(state['events'], plot, origin=started, compact=True)
-        yield f'**Đã hoàn tất {current}.** Thời gian và tiến độ lấy từ worker thật.', dashboard, pd.DataFrame(metrics, columns=METRICS).round(4), timelines.get('FCFS'), timelines.get('SRPT'), downloads.copy()
+            event.update(request_order=index, user_color=user_color(index))
+        runs[current] = dict(events=state['events'], rows=rows, started=started)
+        duration = max(max(r['completion'] for r in run['rows']) - run['started'] for run in runs.values())
+        for name, run in runs.items():
+            plot = pool.output_dir / f'multiuser_{name}_{uuid.uuid4().hex}.png'
+            timelines[name] = timeline_plot(run['events'], plot, run['started'], int(workers), duration)
+        yield f'**Đã hoàn tất {current}.**', dashboard, pd.DataFrame(metrics, columns=METRICS).round(4), timelines.get('FCFS'), timelines.get('SRPT'), completion_plot(runs)
 
 
 def build_multiuser_tab(server):
     choices, preset = dataset_choices()
     with gr.Tab('Multi-user Demo'):
-        gr.Markdown('### Nhiều user → Một hàng đợi → Một pool CPU\nMỗi user một màu, gửi một file độc lập. Chọn file dài cùng file ngắn để thấy rõ FCFS và SRPT.', elem_classes=['guide'])
+        gr.Markdown('### Một workload · Hai cách xếp lịch\nMỗi user một file, một màu. Tất cả cùng chia sẻ một Worker Pool.')
         with gr.Row():
-            uploads = gr.File(label='Upload WAV · có thể chọn nhiều file', file_count='multiple', file_types=['.wav'], type='filepath')
-            dataset = gr.Dropdown(choices, value=preset, multiselect=True, label='Hoặc chọn MUSAN có sẵn · mặc định dài trước, ngắn sau')
-        with gr.Row():
-            users = gr.Slider(1, 32, value=4, step=1, label='Số user đồng thời')
-            workers = gr.Dropdown([1, 2, 4, 8], value=2, label='CPU worker')
-            block = gr.Dropdown(list(BLOCK_SIZES), value=16384, label='Block size · mẫu/kênh')
-            method = gr.Dropdown(list(METHODS), value='delta', label='Thuật toán nén')
-            policy = gr.Radio(['FCFS', 'SRPT'], value='FCFS', label='Scheduler')
-        with gr.Accordion('Lượng tử hóa · chỉ áp dụng cho quantized', open=False):
-            q = gr.Dropdown(list(QUANTIZATION_STEPS), value=64, label='Bước lượng tử Q')
-        with gr.Row():
-            start = gr.Button('Start · Chạy demo', variant='primary')
-            compare = gr.Button('Compare FCFS vs SRPT')
-        status = gr.Markdown('Chọn đầu vào rồi nhấn Start hoặc Compare. Nếu chọn cả upload và dataset, dùng upload trước. Mỗi user nhận một file theo thứ tự; lặp danh sách khi cần.')
+            users = gr.Slider(1, 32, value=4, step=1, label='Số user')
+            workers = gr.Dropdown([1, 2, 4, 8], value=2, label='Số worker')
+        dataset = gr.Dropdown(choices, value=preset, multiselect=True,
+                              label='File từ dataset · mặc định một file dài, ba file ngắn')
+        gr.Markdown('File được gán theo thứ tự chọn, lặp danh sách nếu cần. Mỗi file được chia thành các block độc lập.')
+        compare = gr.Button('Compare FCFS vs SRPT', variant='primary')
+        status = gr.Markdown('Sẵn sàng. FCFS chạy trước, SRPT chạy sau với cùng workload và cấu hình.' if choices
+                             else 'Chưa có dataset. Chạy `python dataset.py`, sau đó khởi động lại ứng dụng.')
         dashboard = gr.HTML()
-        comparison = gr.Markdown('### Số liệu đo thực tế\nChưa có lượt đo. MB = 1.000.000 byte.')
         with gr.Row():
-            fcfs = gr.Image(label='Worker Timeline · FCFS', type='filepath')
-            srpt = gr.Image(label='Worker Timeline · SRPT', type='filepath')
-        files = gr.File(label='Tất cả file SAC đã hoàn tất · tải riêng theo user ở ô Hoàn tất', file_count='multiple')
-        gr.Markdown('**Cách đọc:** ô màu là user; block chờ được hiển thị tối đa 24 ô. SRPT đổi ưu tiên tại ranh giới block, không ngắt block đang chạy. Compare chạy hai lượt riêng trên cùng workload và cấu hình; không mặc định SRPT luôn nhanh hơn.')
-        def display_run(compare, *args):
-            from benchmark import markdown_table
+            with gr.Column():
+                gr.Markdown('**Worker Timeline · FCFS**')
+                fcfs = gr.Image(show_label=False, type='filepath', interactive=False, buttons=[])
+            with gr.Column():
+                gr.Markdown('**Worker Timeline · SRPT**')
+                srpt = gr.Image(show_label=False, type='filepath', interactive=False, buttons=[])
+        gr.Markdown('**Completed requests over time**')
+        completed = gr.Plot(show_label=False)
+        comparison = gr.HTML('<p>Số liệu so sánh sẽ xuất hiện sau khi chạy.</p>')
+        gr.Markdown('Mỗi đoạn màu là một block xử lý thực tế. SRPT ưu tiên file còn ít mẫu nhất tại ranh giới block. '
+                    'Throughput tính bằng request/s; latency thấp hơn là tốt hơn. Kết quả phụ thuộc workload và tải máy.')
+
+        def compare_run(dataset_files, users, workers):
             try:
-                for status, html, frame, fcfs, srpt, files in run_multiuser(server.state.scheduler, *args, compare=compare):
-                    table = '### Số liệu đo thực tế · MB = 1.000.000 byte\n\n' + markdown_table(frame)
-                    yield status, html, table, fcfs, srpt, files
-            except (ValueError, OSError) as error:
+                paths = make_workload(dataset_files, users)
+                for status, html, frame, fcfs, srpt, chart in run_multiuser(server.state.scheduler, paths, workers):
+                    table = frame.to_html(index=False, border=0, classes='comparison-table',
+                                          float_format=lambda value: f'{value:.4f}')
+                    yield status, html, '<div class="comparison-wrap">' + table + '</div>', fcfs, srpt, chart
+            except (ValueError, OSError, RuntimeError) as error:
                 raise gr.Error(str(error)) from error
-        def start_run(*args):
-            yield from display_run(False, *args)
-        def compare_run(*args):
-            yield from display_run(True, *args)
-        inputs = [uploads, dataset, users, workers, block, method, q, policy]
-        outputs = [status, dashboard, comparison, fcfs, srpt, files]
-        for button, callback in ((start, start_run), (compare, compare_run)):
-            button.click(callback, inputs, outputs, concurrency_limit=1, concurrency_id='multiuser_demo')
+
+        compare.click(compare_run, [dataset, users, workers],
+                      [status, dashboard, comparison, fcfs, srpt, completed],
+                      concurrency_limit=1, concurrency_id='demo_processing')

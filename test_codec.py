@@ -103,6 +103,24 @@ def test_ui_build():
         assert app.state.scheduler is not None
 
 
+@pytest.mark.parametrize('method', ['huffman', 'delta', 'quantized_delta'])
+def test_compression_demo_roundtrip_and_downloads(tmp_path, method):
+    from app import compress_audio
+    source = tmp_path / 'demo.wav'
+    values = np.arange(-1000, 1000, dtype=np.int16).reshape(-1, 2)
+    write_wav(source, values, 16000)
+    with Scheduler(2, output_dir=tmp_path / 'outputs') as pool:
+        audio, packed, download, cards = compress_audio(pool, source, method)
+        assert audio == download and Path(packed).read_bytes()[:4] == b'SAC1'
+        recovered, rate = read_wav(download)
+        expected = (values.astype(np.int32) // 64 * 64 + 32) if method == 'quantized_delta' else values
+        np.testing.assert_array_equal(recovered, expected)
+        assert rate == 16000
+        assert all(label in cards for label in ['Original Size', 'Compressed Size', 'Compression Ratio', 'Processing Time'])
+        with pytest.raises(ValueError, match='upload'):
+            compress_audio(pool, None, method)
+
+
 def test_huffman_optimal_example():
     values = [1000, 1002, 1004, 1006, 1004, 1002]
     assert huffman_encode(values)[1] == 12
