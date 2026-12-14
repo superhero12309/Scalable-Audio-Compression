@@ -1,4 +1,4 @@
-"""PCM16 WAV handling and a deterministic, bit-packed Huffman codec."""
+"""PCM16 WAV, Delta and quantization with one ordinary Huffman model per file."""
 from __future__ import annotations
 
 from collections import Counter
@@ -16,6 +16,8 @@ BLOCK_SIZES = (1024, 4096, 16384, 65536)
 HEADER = struct.Struct('<4sBIBBQBIII')
 BLOCK_HEADER = struct.Struct('<BIIiIIII')
 FREQUENCY = struct.Struct('<iI')
+CODEBOOK_HEADER = struct.Struct('<II')  # Unique symbol count and frequency-table CRC32.
+SHARED_CODEBOOK = 1 << 31
 
 
 def validate_parameters(method: str, q: int, block_size: int) -> None:
@@ -139,6 +141,12 @@ def huffman_encode(symbols) -> tuple[dict[int, int], int, bytes]:
     values = [int(value) for value in symbols]
     frequencies = dict(Counter(values))
     codes = huffman_codes(huffman_tree(frequencies))
+    bits, payload = pack_codes(values, codes)
+    return frequencies, bits, payload
+
+
+def pack_codes(values, codes):
+    """Pack ordinary heap/DFS Huffman codes MSB first, not bytes per bit."""
     payload = bytearray()
     buffer = buffered = valid_bits = 0
     for symbol in values:
@@ -152,7 +160,7 @@ def huffman_encode(symbols) -> tuple[dict[int, int], int, bytes]:
         buffer &= (1 << buffered) - 1
     if buffered:
         payload.append(buffer << (8 - buffered))
-    return frequencies, valid_bits, bytes(payload)
+    return valid_bits, bytes(payload)
 
 
 def huffman_decode(frequencies: dict[int, int], valid_bits: int,
@@ -160,52 +168,77 @@ def huffman_decode(frequencies: dict[int, int], valid_bits: int,
     """Reconstruct the tree using frequencies and reject malformed bitstreams."""
     if count < 0 or sum(frequencies.values()) != count or valid_bits < 0:
         raise ValueError('Invalid Huffman symbol count.')
-    if len(payload) != (valid_bits + 7) // 8:
-        raise ValueError('Invalid Huffman payload length.')
-    if valid_bits % 8 and payload[-1] & ((1 << (8 - valid_bits % 8)) - 1):
-        raise ValueError('Nonzero padding bits.')
     tree = huffman_tree(frequencies)
     codes = huffman_codes(tree)
     if valid_bits != sum(frequencies[s] * codes[s][1] for s in frequencies):
         raise ValueError('Invalid Huffman bit length.')
+    values = decode_with_tree(tree, valid_bits, payload, count)
+    if dict(Counter(map(int, values))) != frequencies:
+        raise ValueError('Inconsistent Huffman frequencies.')
+    return values
+
+
+def decode_with_tree(tree, valid_bits, payload, count):
+    """Decode a block using the file tree already built in the parent process."""
+    if count < 0 or valid_bits < 0 or len(payload) != (valid_bits + 7) // 8:
+        raise ValueError('Invalid Huffman payload length.')
+    if valid_bits % 8 and payload[-1] & ((1 << (8 - valid_bits % 8)) - 1):
+        raise ValueError('Nonzero padding bits.')
     if tree is None:
+        if count or valid_bits:
+            raise ValueError('Missing Huffman tree.')
         return np.empty(0, dtype=np.int32)
     if isinstance(tree, int):
-        if any(payload):
+        if valid_bits != count or any(payload):
             raise ValueError('Invalid single-symbol code.')
         return np.full(count, tree, dtype=np.int32)
     values = []
     node = tree
-    for index in range(valid_bits):
-        bit = (payload[index // 8] >> (7 - index % 8)) & 1
-        node = node[bit]
-        if isinstance(node, int):
-            values.append(node)
-            if len(values) > count:
-                raise ValueError('Too many decoded symbols.')
-            node = tree
-    if node is not tree or len(values) != count or dict(Counter(values)) != frequencies:
+    remaining = valid_bits
+    for byte in payload:
+        width = min(8, remaining)
+        for shift in range(7, 7 - width, -1):
+            node = node[(byte >> shift) & 1]
+            if isinstance(node, int):
+                values.append(node)
+                if len(values) > count:
+                    raise ValueError('Too many decoded symbols.')
+                node = tree
+        remaining -= width
+    if node is not tree or len(values) != count:
         raise ValueError('Truncated or inconsistent Huffman stream.')
     return np.asarray(values, dtype=np.int32)
 
 
 def encode_block(samples: np.ndarray, channel: int, block_id: int,
-                 method: str, q: int) -> bytes:
-    """Serialize an independently decodable channel block with CRC32."""
+                 method: str, q: int, codes: dict | None = None) -> bytes:
+    """Serialize a channel block; file jobs supply the shared Huffman codebook."""
     initial, symbols = transform(samples, method, q)
-    frequencies, bits, payload = huffman_encode(symbols)
-    table = b''.join(FREQUENCY.pack(s, f) for s, f in sorted(frequencies.items()))
+    if codes is None:
+        # Retained for SAC v1 reference/compatibility; file jobs always supply codes.
+        frequencies, bits, payload = huffman_encode(symbols)
+        table = b''.join(FREQUENCY.pack(s, f) for s, f in sorted(frequencies.items()))
+        field = len(frequencies)
+    else:
+        bits, payload = pack_codes(symbols, codes)
+        table, field = b'', SHARED_CODEBOOK
     body = table + payload
     return BLOCK_HEADER.pack(channel, block_id, len(samples), initial,
-                             len(frequencies), bits, len(payload), zlib.crc32(body)) + body
+                             field, bits, len(payload), zlib.crc32(body)) + body
 
 
-def decode_block(block: bytes, method: str, q: int) -> tuple[int, int, np.ndarray]:
+def decode_block(block: bytes, method: str, q: int, tree=None) -> tuple[int, int, np.ndarray]:
     """Validate and decode a serialized block; no original audio is needed."""
     if len(block) < BLOCK_HEADER.size:
         raise ValueError('Truncated block header.')
     channel, block_id, count, initial, unique, bits, size, checksum = BLOCK_HEADER.unpack_from(block)
     body = block[BLOCK_HEADER.size:]
+    symbol_count = count - 1 if method in ('delta', 'quantized_delta') and count else count
+    if unique == SHARED_CODEBOOK:
+        if len(body) != size or zlib.crc32(body) != checksum:
+            raise ValueError('Invalid block length or checksum.')
+        symbols = decode_with_tree(tree, bits, body, symbol_count)
+        return channel, block_id, inverse_transform(initial, symbols, method, q, count)
     if len(body) != unique * FREQUENCY.size + size or zlib.crc32(body) != checksum:
         raise ValueError('Invalid block length or checksum.')
     frequencies = {}
@@ -214,7 +247,6 @@ def decode_block(block: bytes, method: str, q: int) -> tuple[int, int, np.ndarra
         if symbol in frequencies:
             raise ValueError('Duplicate Huffman symbol.')
         frequencies[symbol] = frequency
-    symbol_count = count - 1 if method in ('delta', 'quantized_delta') and count else count
     symbols = huffman_decode(frequencies, bits, body[unique * FREQUENCY.size:], symbol_count)
     return channel, block_id, inverse_transform(initial, symbols, method, q, count)
 
@@ -228,6 +260,14 @@ def compression_jobs(path: str | Path, method: str = 'delta', q: int = 1,
             for channel in range(channels) for start in range(0, frames, block_size)]
     metadata = dict(rate=rate, channels=channels, frames=frames, method=method,
                     q=q, block_size=block_size, blocks=len(jobs))
+    frequencies = Counter()
+    for samples, _, _, _, _ in jobs:
+        _, symbols = transform(samples, method, q)
+        frequencies.update(map(int, symbols))
+    # One model per file, with the same sorted-symbol/heap tie rule as SAC v1.
+    metadata['frequencies'] = dict(frequencies)
+    codes = huffman_codes(huffman_tree(metadata['frequencies']))
+    jobs = [(*job, codes) for job in jobs]
     return metadata, jobs
 
 
@@ -236,10 +276,16 @@ def assemble_compressed(metadata: dict, blocks: list[bytes], output: str | Path)
     if len(blocks) != metadata['blocks']:
         raise ValueError('Missing compressed blocks.')
     blocks = sorted(blocks, key=lambda b: BLOCK_HEADER.unpack_from(b)[:2])
-    header = HEADER.pack(b'SAC1', 1, metadata['rate'], 16, metadata['channels'],
+    version = 2 if 'frequencies' in metadata else 1
+    header = HEADER.pack(b'SAC1', version, metadata['rate'], 16, metadata['channels'],
                          metadata['frames'], METHODS.index(metadata['method']),
                          metadata['block_size'], metadata['blocks'], metadata['q'])
-    Path(output).write_bytes(header + b''.join(blocks))
+    table = b''
+    if version == 2:
+        frequencies = metadata['frequencies']
+        table = b''.join(FREQUENCY.pack(s, f) for s, f in sorted(frequencies.items()))
+        table = CODEBOOK_HEADER.pack(len(frequencies), zlib.crc32(table)) + table
+    Path(output).write_bytes(header + table + b''.join(blocks))
     payload_bytes = sum(BLOCK_HEADER.unpack_from(block)[6] for block in blocks)
     size = Path(output).stat().st_size
     return dict(compressed_bytes=size, payload_bytes=payload_bytes, metadata_bytes=size - payload_bytes)
@@ -251,7 +297,7 @@ def read_compressed(path: str | Path) -> tuple[dict, list[bytes]]:
     if len(raw) < HEADER.size:
         raise ValueError('Truncated SAC header.')
     magic, version, rate, depth, channels, frames, method_id, block_size, count, q = HEADER.unpack_from(raw)
-    if magic != b'SAC1' or version != 1 or depth != 16 or channels not in (1, 2) or not 1 <= rate <= 768000 or method_id >= len(METHODS):
+    if magic != b'SAC1' or version not in (1, 2) or depth != 16 or channels not in (1, 2) or not 1 <= rate <= 768000 or method_id >= len(METHODS):
         raise ValueError('Unsupported SAC header.')
     method = METHODS[method_id]
     validate_parameters(method, q, block_size)
@@ -259,7 +305,31 @@ def read_compressed(path: str | Path) -> tuple[dict, list[bytes]]:
     if count != channels * blocks_per_channel or count > (len(raw) - HEADER.size) // BLOCK_HEADER.size:
         raise ValueError('Invalid block count.')
     offset = HEADER.size
+    frequencies, tree, expected_bits = {}, None, None
+    if version == 2:
+        if offset + CODEBOOK_HEADER.size > len(raw):
+            raise ValueError('Truncated shared codebook header.')
+        unique, checksum = CODEBOOK_HEADER.unpack_from(raw, offset)
+        offset += CODEBOOK_HEADER.size
+        expected_symbols = frames * channels - (count if method in ('delta', 'quantized_delta') else 0)
+        if unique > min(expected_symbols, 131071):
+            raise ValueError('Invalid shared symbol count.')
+        end = offset + unique * FREQUENCY.size
+        if end > len(raw) or zlib.crc32(raw[offset:end]) != checksum:
+            raise ValueError('Invalid shared codebook length or checksum.')
+        for index in range(unique):
+            symbol, frequency = FREQUENCY.unpack_from(raw, offset + index * FREQUENCY.size)
+            if symbol in frequencies or frequency <= 0 or not -65535 <= symbol <= 65535:
+                raise ValueError('Invalid shared Huffman frequencies.')
+            frequencies[symbol] = frequency
+        if sum(frequencies.values()) != expected_symbols:
+            raise ValueError('Invalid shared Huffman symbol total.')
+        offset = end
+        tree = huffman_tree(frequencies)
+        codes = huffman_codes(tree)
+        expected_bits = sum(frequency * codes[symbol][1] for symbol, frequency in frequencies.items())
     blocks, seen = [], set()
+    actual_bits = 0
     for _ in range(count):
         if offset + BLOCK_HEADER.size > len(raw):
             raise ValueError('Truncated SAC block.')
@@ -267,19 +337,42 @@ def read_compressed(path: str | Path) -> tuple[dict, list[bytes]]:
         if channel >= channels or block_id >= blocks_per_channel or (channel, block_id) in seen:
             raise ValueError('Invalid or duplicate block ID.')
         expected = min(block_size, frames - block_id * block_size)
-        if samples != expected or unique > samples or size != (bits + 7) // 8 or bits > samples * max(1, unique):
+        shared = version == 2 and unique == SHARED_CODEBOOK
+        if (samples != expected or size != (bits + 7) // 8 or
+                (version == 2 and not shared) or
+                (not shared and (unique > samples or bits > samples * max(1, unique)))):
             raise ValueError('Invalid block dimensions.')
-        end = offset + BLOCK_HEADER.size + unique * FREQUENCY.size + size
+        end = offset + BLOCK_HEADER.size + (0 if shared else unique * FREQUENCY.size) + size
         if end > len(raw):
             raise ValueError('Truncated SAC payload.')
         blocks.append(raw[offset:end])
         seen.add((channel, block_id))
         offset = end
+        actual_bits += bits
     if offset != len(raw):
         raise ValueError('Unexpected trailing SAC data.')
+    if expected_bits is not None and actual_bits != expected_bits:
+        raise ValueError('Invalid total Huffman payload bits.')
     metadata = dict(rate=rate, channels=channels, frames=frames, method=method,
-                    q=q, block_size=block_size, blocks=count)
+                    q=q, block_size=block_size, blocks=count, version=version, tree=tree)
+    if version == 2:
+        metadata['frequencies'] = frequencies
     return metadata, blocks
+
+
+def compressed_layout(path: str | Path) -> dict:
+    """Account for all bytes and padding without rounding mixed final bytes twice."""
+    metadata, blocks = read_compressed(path)
+    fields = [BLOCK_HEADER.unpack_from(block) for block in blocks]
+    shared = metadata['version'] == 2
+    result = dict(file_header_bytes=HEADER.size, block_header_bytes=len(blocks) * BLOCK_HEADER.size,
+                  codec_metadata_bytes=CODEBOOK_HEADER.size if shared else 0,
+                  codebook_bytes=(len(metadata['frequencies']) * FREQUENCY.size if shared
+                                  else sum(f[4] * FREQUENCY.size for f in fields)),
+                  payload_bits=sum(f[5] for f in fields), padding_bits=sum(f[6] * 8 - f[5] for f in fields))
+    assert ((result['file_header_bytes'] + result['block_header_bytes'] + result['codec_metadata_bytes'] +
+             result['codebook_bytes']) * 8 + result['payload_bits'] + result['padding_bits']) == Path(path).stat().st_size * 8
+    return result
 
 
 def assemble_wav(metadata: dict, blocks: list[tuple], output: str | Path) -> None:
@@ -307,4 +400,5 @@ def compress_file(source: str | Path, output: str | Path, method: str = 'delta',
 
 def decompress_file(source: str | Path, output: str | Path) -> None:
     metadata, blocks = read_compressed(source)
-    assemble_wav(metadata, [decode_block(block, metadata['method'], metadata['q']) for block in blocks], output)
+    assemble_wav(metadata, [decode_block(block, metadata['method'], metadata['q'], metadata.get('tree'))
+                            for block in blocks], output)

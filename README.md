@@ -22,11 +22,11 @@ Nếu đã có dataset cục bộ, bỏ qua `python dataset.py`. Dataset chưa c
 ## Tab 1 · Audio Compression
 
 1. Upload **WAV PCM signed 16-bit, mono hoặc stereo**.
-2. Chọn **Huffman**, **Delta + Huffman**, hoặc **Quantized Delta + Huffman**.
+2. Chọn **Huffman**, **Delta + Huffman**, hoặc **Uniform Quantization + Huffman**.
 3. Ở phần **Compression**, nhấn **Compress** để nén, nghe Original Audio và tải SAC. Bước này chỉ nén, không tự giải nén.
 4. Ở phần **Restore**, dùng SAC vừa nén được điền sẵn hoặc upload SAC đã lưu, rồi nhấn **Restore**. Nghe Restored Audio và tải WAV khôi phục; không cần WAV gốc hoặc chọn lại thuật toán.
 
-Hai phương pháp đầu giữ nguyên mẫu PCM. Phương pháp lượng tử hóa dùng **Q = 64**, có mất mát. Block size mặc định **16.384 mẫu/kênh**. Engine vẫn hỗ trợ phương pháp `quantized` cho API và benchmark; giao diện chỉ đưa ra ba lựa chọn cần thiết.
+Hai phương pháp đầu giữ nguyên mẫu PCM. Phương pháp lossy là **PCM → Uniform Quantization → Huffman**, dùng **Q = 64**, có mất mát và không thêm bước Delta. Block size mặc định **16.384 mẫu/kênh**. Phương pháp `quantized_delta` cũ chỉ giữ cho tương thích API/file và thí nghiệm lịch sử.
 
 | Thông số | Cách tính |
 | --- | --- |
@@ -80,6 +80,8 @@ Xem [nguồn dữ liệu](data/MUSAN.md), [manifest](data/musan/manifest.csv), [
 
 ## Benchmark
 
+Đã sửa overhead gây hiện tượng WAV 19,200 MB thành SAC 27,900 MB: nguyên nhân chính là bảng tần suất Huffman lặp ở từng block. Encoder mới dùng **một cây/bảng Huffman thông thường chung cho toàn file**, chỉ lưu bảng tần suất một lần; worker nén/giải nén block bằng cùng model. Không dùng Canonical Huffman hoặc thêm codec mới. Xem [phân tích nguyên nhân, kiểm chứng thuật toán và kết quả trước/sau](results/codec_audit/README.md).
+
 ```powershell
 python benchmark.py --experiment lossless --quick
 python benchmark.py --experiment lossy --quick
@@ -89,7 +91,7 @@ python benchmark.py --experiment all
 
 Có các thí nghiệm `lossless`, `lossy`, `parallel`, `scheduling`, `all`; ít nhất ba lượt đo mỗi cấu hình, loại warm-up. Quick giảm số file/cấu hình, giữ nguyên WAV. Kết quả gồm CSV, biểu đồ PNG/SVG, cấu hình máy, manifest và tổng hợp; quick ở `results/quick/`, full ở `results/musan/`. Dùng `--manifest`, `--output`, `--repeats` nếu cần. Không trộn kết quả khác manifest/chế độ trong cùng thư mục.
 
-[Kết quả quick đã lưu](results/quick/summary.md) đo lossless trên ba WAV MUSAN gốc, mỗi loại một file. Chưa có kết quả full sweep; xem [hướng dẫn kết quả](results/README.md).
+[Kết quả quick cũ (SAC v1)](results/quick/summary.md) đo lossless trên ba WAV MUSAN gốc, mỗi loại một file. Kết quả trước/sau bảng Huffman chung ở [codec_audit](results/codec_audit/measurements.md). Chưa có kết quả full sweep; xem [hướng dẫn kết quả](results/README.md).
 
 ## Cấu trúc
 
@@ -100,6 +102,7 @@ codec.py          WAV PCM16, Huffman, delta, lượng tử hóa và container SA
 scheduler.py      Một Worker Pool dùng chung, FCFS/SRPT tại ranh giới block
 dataset.py        Chọn, tải và xác minh MUSAN
 benchmark.py      Thí nghiệm, CSV, biểu đồ và tổng hợp
+codec_audit.py    Đo trước/sau từ cùng WAV và code baseline Git; phân tích từng thành phần SAC
 test_codec.py     Codec, scheduler, API và nén/giải nén qua demo
 test_multiuser.py Workload, hàng đợi, chỉ số, biểu đồ và hai scheduler thật
 test_dataset.py   Ranh giới thời lượng, lựa chọn dữ liệu và xác minh WAV
@@ -108,6 +111,6 @@ results/          Kết quả benchmark có thể tái lập
 outputs/          Kết quả demo cục bộ, được tạo tự động và bỏ qua bởi Git
 ```
 
-API: `POST /api/compress`, `POST /api/decompress`, `GET /api/requests/{id}`, `GET /api/requests/{id}/result`, `GET /api/system`. API hỗ trợ 4 phương pháp codec, block size 1.024/4.096/16.384/65.536 và 1/2/4/8 worker. SAC v1 lưu metadata, block độc lập, bảng tần suất Huffman, payload bit và CRC32; giải mã không cần WAV gốc.
+API: `POST /api/compress`, `POST /api/decompress`, `GET /api/requests/{id}`, `GET /api/requests/{id}/result`, `GET /api/system`. API hỗ trợ 4 phương pháp codec, block size 1.024/4.096/16.384/65.536 và 1/2/4/8 worker. Encoder ghi **SAC v2**: metadata, một bảng tần suất chung, block độc lập sau khi đọc model, payload bit và CRC32. Decoder đọc cả **SAC v1/v2**, không cần WAV gốc. CR vẫn có thể dưới 1 khi chi phí bảng/header lớn hơn phần tiết kiệm; không có raw fallback hoặc thuật toán thay thế.
 
 Đây là demo cục bộ: trạng thái request ở RAM, file kết quả ở `outputs/`. Input/jobs cũng ở bộ nhớ; nhiều file dài có thể tốn RAM. Kiểm thử dùng dữ liệu nhỏ có kiểm soát để kiểm tra tính đúng; số đo trình bày lấy từ dataset và worker thực tế.

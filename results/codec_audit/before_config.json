@@ -1,0 +1,21 @@
+{
+  "baseline": "1b2140e",
+  "phase": "before",
+  "repeats": 3,
+  "workers": 1,
+  "execution": "Sequential codec reference, including read/serialization/write; excludes warm-up and metrics",
+  "block_size": 16384,
+  "lossy_q": 64,
+  "machine": {
+    "cpu": "13th Gen Intel(R) Core(TM) i7-13650HX",
+    "logical_cores": 20,
+    "ram_bytes": 25480257536,
+    "os": "Windows-10-10.0.26300-SP0",
+    "python": "3.10.11",
+    "numpy": "2.1.3",
+    "pandas": "2.3.3",
+    "utc_timestamp": "2026-12-14T17:11:28.854671+00:00",
+    "seed": 232
+  },
+  "manifest_sha256": "37f35ba90e0db0bc26f6a83aaddcbfe1e7f8fe3b544b30528881b7547307d01d"
+}

@@ -103,7 +103,7 @@ def test_ui_build():
         assert app.state.scheduler is not None
 
 
-@pytest.mark.parametrize('method', ['huffman', 'delta', 'quantized_delta'])
+@pytest.mark.parametrize('method', ['huffman', 'delta', 'quantized'])
 def test_compression_demo_roundtrip_and_downloads(tmp_path, method):
     from app import compress_audio, restore_audio
     source = tmp_path / 'demo.wav'
@@ -118,7 +118,7 @@ def test_compression_demo_roundtrip_and_downloads(tmp_path, method):
         assert audio == download and Path(packed).read_bytes()[:4] == b'SAC1'
         assert 'Restore Time:' in restore_time
         recovered, rate = read_wav(download)
-        expected = (values.astype(np.int32) // 64 * 64 + 32) if method == 'quantized_delta' else values
+        expected = (values.astype(np.int32) // 64 * 64 + 32) if method == 'quantized' else values
         np.testing.assert_array_equal(recovered, expected)
         assert rate == 16000
         assert all(label in cards for label in ['Original Size', 'Compressed Size', 'Compression Ratio', 'Processing Time'])
@@ -141,7 +141,6 @@ def test_benchmark_preparation(tmp_path):
 
 
 def test_busy_configuration_and_worker_error(tmp_path):
-    from codec import HEADER, BLOCK_HEADER
     source = tmp_path / 'input.wav'
     write_wav(source, np.arange(10000, dtype=np.int16)[:, None], 8000)
     with Scheduler(1, output_dir=tmp_path / 'out') as scheduler:
@@ -151,7 +150,7 @@ def test_busy_configuration_and_worker_error(tmp_path):
         scheduler.wait(key)
         corrupted = tmp_path / 'corrupted.sac'
         raw = bytearray(Path(scheduler.status(key)['output']).read_bytes())
-        raw[HEADER.size + BLOCK_HEADER.size] ^= 128
+        raw[-1] ^= 128  # Keep shared-table framing valid; exercise worker CRC failure.
         corrupted.write_bytes(raw)
         bad = scheduler.submit(corrupted, 'decompress')
         with pytest.raises(ValueError, match='checksum'):
@@ -254,7 +253,7 @@ def test_container(tmp_path, method, channels, frames):
     assert stats['metadata_bytes'] + stats['payload_bytes'] == packed.stat().st_size
     source.unlink()
     metadata, blocks = read_compressed(packed)
-    decoded = [decode_block(b, method, q) for b in reversed(blocks)]
+    decoded = [decode_block(b, method, q, metadata['tree']) for b in reversed(blocks)]
     assemble_wav(metadata, decoded, result)
     recovered, rate = read_wav(result)
     expected = values if q == 1 else (values.astype(np.int32) // q * q + q//2).astype(np.int16)
@@ -342,3 +341,78 @@ def test_unsupported_wav_format(tmp_path, channels, width):
         audio.writeframes(bytes(10 * channels * width))
     with pytest.raises(ValueError, match='16-bit'):
         read_wav(path)
+
+
+@pytest.mark.parametrize('method', ['huffman', 'delta', 'quantized'])
+def test_one_file_model_built_once_and_reused_by_all_blocks(tmp_path, monkeypatch, method):
+    import codec
+    source, packed, restored = [tmp_path / name for name in ('input.wav', 'output.sac', 'restored.wav')]
+    values = np.tile(np.array([-32768, 32767, 0, -1, 1], dtype=np.int16), 1100).reshape(-1, 2)
+    write_wav(source, values, 44100)
+    builds = []
+    original_tree = codec.huffman_tree
+    def counted_tree(frequencies):
+        builds.append(dict(frequencies))
+        return original_tree(frequencies)
+    monkeypatch.setattr(codec, 'huffman_tree', counted_tree)
+    q = 64 if method == 'quantized' else 1
+    compress_file(source, packed, method, q, 1024)
+    assert len(builds) == 1  # Parent preprocesses/builds once, not once per block.
+    builds.clear()
+    decompress_file(packed, restored)
+    assert len(builds) == 1  # Parent rebuilds once; block decoders only traverse it.
+    expected = values if q == 1 else values.astype(np.int32) // q * q + q // 2
+    np.testing.assert_array_equal(read_wav(restored)[0], expected)
+    metadata, blocks = read_compressed(packed)
+    assert metadata['version'] == 2 and len(blocks) > 1
+    assert all(codec.BLOCK_HEADER.unpack_from(block)[4] == codec.SHARED_CODEBOOK for block in blocks)
+    assert sum(metadata['frequencies'].values()) == values.size - (len(blocks) if method == 'delta' else 0)
+    if method == 'quantized':
+        from collections import Counter
+        assert metadata['frequencies'] == dict(Counter((values.astype(np.int32) // q).ravel()))
+        assert np.max(np.abs(read_wav(restored)[0].astype(np.int32) - values.astype(np.int32))) <= q // 2
+    sizes = codec.compressed_layout(packed)
+    assert sizes['codebook_bytes'] == len(metadata['frequencies']) * codec.FREQUENCY.size
+    assert sizes['codec_metadata_bytes'] == codec.CODEBOOK_HEADER.size
+
+
+def test_equal_frequencies_are_deterministic(tmp_path):
+    from codec import huffman_codes, huffman_tree
+    frequencies = {-2: 10, -1: 10, 0: 10, 1: 10, 2: 10}
+    assert huffman_codes(huffman_tree(frequencies)) == huffman_codes(huffman_tree(dict(reversed(list(frequencies.items())))))
+    source = tmp_path / 'source.wav'
+    write_wav(source, np.tile(np.arange(-2, 3, dtype=np.int16), 1000)[:, None], 8000)
+    paths = [tmp_path / name for name in ('first.sac', 'second.sac')]
+    for packed in paths:
+        compress_file(source, packed, block_size=1024)
+    assert paths[0].read_bytes() == paths[1].read_bytes()
+
+
+@pytest.mark.parametrize('method', METHODS)
+def test_v1_sac_backward_compatibility(tmp_path, method):
+    from codec import assemble_compressed, encode_block
+    values = np.array([-32768, 32767, 0, -1, 1], dtype=np.int16)
+    q = 64 if method.startswith('quantized') else 1
+    # Omitting the shared model writes the original, self-contained v1 block.
+    block = encode_block(values, 0, 0, method, q)
+    metadata = dict(rate=8000, channels=1, frames=len(values), method=method, q=q, block_size=1024, blocks=1)
+    packed, restored = tmp_path / 'legacy.sac', tmp_path / 'restored.wav'
+    assemble_compressed(metadata, [block], packed)
+    assert read_compressed(packed)[0]['version'] == 1
+    decompress_file(packed, restored)
+    expected = values if q == 1 else values.astype(np.int32) // q * q + q // 2
+    np.testing.assert_array_equal(read_wav(restored)[0][:, 0], expected)
+
+
+def test_shared_codebook_checksum_and_single_storage(tmp_path):
+    from codec import HEADER, CODEBOOK_HEADER, compressed_layout
+    source, packed = tmp_path / 'source.wav', tmp_path / 'packed.sac'
+    write_wav(source, np.arange(5000, dtype=np.int16)[:, None], 8000)
+    compress_file(source, packed, block_size=1024)
+    sizes = compressed_layout(packed)
+    assert sizes['codebook_bytes'] == 8  # One global entry for delta=1, not five tables.
+    raw = bytearray(packed.read_bytes())
+    raw[HEADER.size + CODEBOOK_HEADER.size] ^= 1
+    packed.write_bytes(raw)
+    with pytest.raises(ValueError, match='checksum'):
+        read_compressed(packed)

@@ -108,7 +108,7 @@ class Scheduler:
                 costs = [len(job[0]) for job in jobs]
             elif operation == 'decompress':
                 metadata, blocks = read_compressed(source)
-                jobs = [(block, metadata['method'], metadata['q']) for block in blocks]
+                jobs = [(block, metadata['method'], metadata['q'], metadata.get('tree')) for block in blocks]
                 costs = [BLOCK_HEADER.unpack_from(block)[2] for block in blocks]
             else:
                 raise ValueError('Operation must be compress or decompress.')

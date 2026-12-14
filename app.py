@@ -19,7 +19,7 @@ from multiuser import build_multiuser_tab, MULTIUSER_CSS
 ROOT = Path(__file__).resolve().parent
 DEMO_METHODS = [('Huffman · lossless', 'huffman'),
                 ('Delta + Huffman · lossless', 'delta'),
-                ('Quantized Delta + Huffman · lossy', 'quantized_delta')]
+                ('Uniform Quantization + Huffman · lossy', 'quantized')]
 DEMO_CSS = '''
 :root {color-scheme: light;}
 body, .gradio-container {background:#f6f8fc!important;color:#172b42!important;}
@@ -69,7 +69,7 @@ def compress_audio(pool, path, method):
         raise ValueError('Thuật toán không hợp lệ.')
     started = time.perf_counter()
     encoded = pool.wait(pool.submit(path, method=method,
-                                    q=64 if method == 'quantized_delta' else 1))
+                                    q=64 if method == 'quantized' else 1))
     elapsed = time.perf_counter() - started
     original_size = Path(path).stat().st_size
     compressed_size = Path(encoded['output']).stat().st_size
