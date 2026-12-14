@@ -58,3 +58,20 @@ one; otherwise it equals sample count. IDs are zero based. Empty audio has no
 blocks. The container preserves rate, channels and frames. Size metrics include
 headers, frequency tables and padding. 67 tests pass, including independent
 reopening, shuffled block assembly, stereo, empty WAV and damaged files.
+
+## Shared scheduling (phase 5)
+
+One condition-locked scheduler serves all requests through one spawn-based
+ProcessPoolExecutor. At most `workers` futures exist at once. FCFS selects
+earliest arrivals with pending blocks. SRPT minimizes incomplete samples
+(pending plus running), with arrival/sequence tie breakers. This is a
+block-boundary SRPT approximation on multiple workers, not optimal preemptive
+single-CPU SRPT. Estimates use 100,000 samples/s initially; this fixed scale
+does not affect ordering and does not use future completion times. Running
+blocks are never interrupted. Worker slots are logical dispatch lanes;
+events additionally record actual process PIDs and execution timestamps.
+Pool startup and IPC are excluded from block execution spans but included
+in end-to-end response. Arrival is captured before input preparation; burst
+registration is atomic. Settings change only while idle. Close drains work.
+72 tests pass, including actual concurrent requests and deterministic virtual
+policy tests (8.5 FCFS / 6.0 SRPT), which are not benchmark measurements.

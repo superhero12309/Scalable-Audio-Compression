@@ -5,6 +5,61 @@ import pytest
 from codec import read_wav, write_wav, huffman_encode, huffman_decode
 from codec import transform, inverse_transform, quality_metrics, METHODS, QUANTIZATION_STEPS
 from codec import compress_file, decompress_file, read_compressed, decode_block, assemble_wav
+from scheduler import Scheduler, priority_key
+
+
+@pytest.mark.parametrize('policy,expected', [('FCFS', 8.5), ('SRPT', 6.0)])
+def test_deterministic_scheduler(policy, expected):
+    # Virtual one-unit blocks test policy only; never used as measured performance.
+    arrival, costs, completion = [0, 1], [8, 2], {}
+    dispatches = []
+    for now in range(10):
+        candidates = [i for i in range(2) if arrival[i] <= now and costs[i]]
+        selected = min(candidates, key=lambda i: priority_key(policy, arrival[i], costs[i], i))
+        dispatches.append(selected)
+        costs[selected] -= 1
+        if not costs[selected]:
+            completion[selected] = now + 1
+    assert np.mean([completion[i] - arrival[i] for i in range(2)]) == expected
+    assert dispatches[1] == (0 if policy == 'FCFS' else 1)
+
+
+@pytest.mark.parametrize('policy', ['FCFS', 'SRPT'])
+def test_shared_pool(tmp_path, policy):
+    from concurrent.futures import ThreadPoolExecutor
+    paths = []
+    for i, length in enumerate([14001, 1025, 8000, 3]):
+        path = tmp_path / f'{i}.wav'
+        write_wav(path, np.random.default_rng(i).integers(-2000, 2000, (length, 2), dtype=np.int16), 8000)
+        paths.append(path)
+    with Scheduler(2, policy, tmp_path / 'outputs') as scheduler:
+        ids = scheduler.submit_batch([dict(source=p, block_size=1024) for p in paths])
+        statuses = [scheduler.wait(key) for key in ids]
+        with ThreadPoolExecutor(4) as clients:
+            decodes = list(clients.map(lambda s: scheduler.submit(s['output'], 'decompress'), statuses))
+        for source, key in zip(paths, decodes):
+            restored = scheduler.wait(key)['output']
+            np.testing.assert_array_equal(read_wav(source)[0], read_wav(restored)[0])
+        events = scheduler.snapshot()['events']
+        assert len({(e['request_id'], e['block']) for e in events}) == len(events)
+        assert all(e['end'] >= e['start'] >= e['dispatch'] for e in events)
+        for slot in range(2):
+            sequence = [e for e in events if e['slot'] == slot]
+            assert all(a['end'] <= b['start'] for a, b in zip(sequence, sequence[1:]))
+        first = [e for e in events if e['request_id'] in ids][0]
+        assert first['request_id'] == (ids[0] if policy == 'FCFS' else ids[3])
+        scheduler.configure(1, 'FCFS')
+
+
+def test_close_drains(tmp_path):
+    source = tmp_path / 'in.wav'
+    write_wav(source, np.zeros((2049, 1), dtype=np.int16), 8000)
+    scheduler = Scheduler(1, output_dir=tmp_path / 'out')
+    key = scheduler.submit(source, block_size=1024)
+    scheduler.close()
+    assert scheduler.status(key)['status'] == 'completed'
+    with pytest.raises(RuntimeError):
+        scheduler.submit(source)
 
 
 @pytest.mark.parametrize('method', METHODS)
