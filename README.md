@@ -23,3 +23,11 @@ pytest -v
 
 Dataset WAVs, generated downloads, virtual environments and secrets are excluded
 from Git. There is currently no configured GitHub remote.
+
+## WAV and Huffman (phase 2)
+
+`codec.py` reads/writes interleaved mono/stereo PCM16 with `wave` and NumPy.
+Unsupported or truncated WAVs fail clearly. Huffman uses a sorted frequency
+heap with serial tie breakers, iterative tree traversal, integer codes and
+MSB-first packed bytes. A single symbol uses code 0 of length 1. The decoder
+checks symbol counts, frequencies, valid bits and zero padding. Nine tests pass.
