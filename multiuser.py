@@ -57,14 +57,21 @@ def dataset_choices():
     return choices, preset
 
 
-def make_workload(dataset_files, users, uploads=None, operation='compress'):
+def file_operation(path):
+    extension = Path(path).suffix.lower()
+    if extension not in ('.wav', '.sac'):
+        raise ValueError(f'{Path(path).name}: chỉ nhận WAV để nén hoặc SAC để giải nén.')
+    return 'compress' if extension == '.wav' else 'decompress'
+
+
+def make_workload(dataset_files, users, uploads=None, operation='auto'):
     if not 1 <= int(users) <= 32:
         raise ValueError('Chọn từ 1 đến 32 user.')
-    if operation not in ('compress', 'decompress'):
+    if operation not in ('auto', 'compress', 'decompress'):
         raise ValueError('Loại thao tác không hợp lệ.')
     if uploads:
         paths = [Path(path) for path in uploads]
-    elif operation == 'compress':
+    elif operation in ('auto', 'compress'):
         available = {value for _, value in dataset_choices()[0]}
         if any(path not in available for path in (dataset_files or [])):
             raise ValueError('File dataset không có sẵn trên máy. Chạy python dataset.py.')
@@ -75,10 +82,10 @@ def make_workload(dataset_files, users, uploads=None, operation='compress'):
         raise ValueError('Hãy upload SAC để giải nén.' if operation == 'decompress' else
                          'Hãy upload WAV hoặc chọn file MUSAN trước khi chạy.')
     for path in paths:
-        extension = '.sac' if operation == 'decompress' else '.wav'
-        if not path.is_file() or path.suffix.lower() != extension:
-            raise ValueError(f'{path.name}: cần file {extension.upper()} có sẵn.')
-        if operation == 'compress':
+        actual_operation = file_operation(path)
+        if not path.is_file() or (operation != 'auto' and actual_operation != operation):
+            raise ValueError(f'{path.name}: file không có sẵn hoặc không đúng loại thao tác.')
+        if actual_operation == 'compress':
             info = wav_info(str(path))
             if info['bit_depth'] != 16 or info['channels'] not in (1, 2):
                 raise ValueError(f'{path.name}: cần WAV PCM16 mono/stereo.')
@@ -110,10 +117,11 @@ def make_arrivals(users, mode='All at once', window=3, seed=232, manual=''):
 
 def arrival_table(paths, arrivals):
     rows = ''.join(f'<tr><td><span class="mu-badge" style="background:{user_color(i)}">User {i + 1}</span></td>'
-                   f'<td>{escape(Path(paths[i]).name)}</td><td>{arrivals[i]:.6g}</td></tr>'
+                   f'<td>{escape(Path(paths[i]).name)}</td>'
+                   f'<td>{"Nén" if file_operation(paths[i]) == "compress" else "Giải nén"}</td><td>{arrivals[i]:.6g}</td></tr>'
                    for i in sorted(range(len(paths)), key=lambda index: (arrivals[index], index)))
     return ('<div class="comparison-wrap" style="max-height:300px;overflow:auto"><table class="comparison-table">'
-            '<thead><tr><th>User ID</th><th>File name</th><th>Arrival time (s)</th></tr></thead>'
+            '<thead><tr><th>User ID</th><th>File name</th><th>Thao tác</th><th>Arrival time (s)</th></tr></thead>'
             f'<tbody>{rows}</tbody></table></div>')
 
 
@@ -169,12 +177,13 @@ def live_dashboard(state, ids, paths, arrivals=None, elapsed=0):
             offset = (arrivals or [0] * len(ids))[i]
             status = 'Chưa đến' if elapsed < offset else 'Chờ tiếp nhận'
             progress += item(f'{user_badge(i)} · {status} · {offset:.3f}s'
-                             f'<div class="mu-file">{escape(Path(paths[i]).name)}</div>')
+                             f'<div class="mu-file">{"Nén" if file_operation(paths[i]) == "compress" else "Giải nén"} · {escape(Path(paths[i]).name)}</div>')
     for row in state['requests']:
         key = row['request_id']
         name = escape(Path(paths[owners[key]]).name)
         status = {'queued': 'Đang chờ', 'running': 'Đang xử lý', 'completed': 'Hoàn tất', 'failed': 'Lỗi'}[row['status']]
-        progress += item(f'{badge(key)} <span class="mu-file">{status}</span>'
+        operation = 'Giải nén' if row['operation'] == 'decompress' else 'Nén'
+        progress += item(f'{badge(key)} <span class="mu-file">{operation} · {status}</span>'
                          f'<div class="mu-file">{name}</div>'
                          f'<div class="mu-bar"><div style="width:{row["progress_pct"]:.2f}%;height:100%;background:{user_color(owners[key])}"></div></div>'
                          f'{row["completed"]}/{row["block_count"]} block · {row["progress_pct"]:.0f}%')
@@ -210,7 +219,10 @@ def timeline_plot(events, destination, origin, workers, duration):
             axis.broken_barh([(event['start'] - origin, event['end'] - event['start'])],
                              (event['slot'] - .32, .64), facecolors=event['user_color'])
         owners = {e['request_order']: e['user_color'] for e in events}
-        axis.legend(handles=[Patch(color=color, label=f'User {i + 1}') for i, color in sorted(owners.items())],
+        operations = {e['request_order']: e.get('operation') for e in events}
+        axis.legend(handles=[Patch(color=color, label=f'User {i + 1}' +
+                                       (' · Nén' if operations[i] == 'compress' else ' · Giải nén' if operations[i] == 'decompress' else ''))
+                                 for i, color in sorted(owners.items())],
                     loc='upper center', bbox_to_anchor=(.5, 1.25), ncol=min(4, len(owners)), fontsize=8)
         axis.set(yticks=list(range(workers)), yticklabels=[f'Worker {i + 1}' for i in range(workers)],
                  xlabel='Time (s)', xlim=(0, max(duration, .001)), ylim=(-.7, workers - .3))
@@ -240,19 +252,20 @@ def completion_plot(runs):
     return figure
 
 
-def run_multiuser(pool, paths, workers, operation='compress', arrivals=None):
+def run_multiuser(pool, paths, workers, operation='auto', arrivals=None):
     """Replay one arrival trace twice; a sender thread keeps the live UI responsive."""
     from benchmark import warmup
-    if operation not in ('compress', 'decompress') or not paths:
+    if operation not in ('auto', 'compress', 'decompress') or not paths:
         raise ValueError('Chọn loại thao tác và ít nhất một file hợp lệ.')
     arrivals = list(arrivals) if arrivals is not None else [0.0] * len(paths)
     if len(arrivals) != len(paths) or any(not np.isfinite(value) or value < 0 for value in arrivals):
         raise ValueError('Mỗi user cần một arrival time không âm, hữu hạn.')
-    specifications = [dict(source=path, operation=operation) for path in paths]
-    if operation == 'compress':
-        for specification in specifications:
+    specifications = [dict(source=path, operation=file_operation(path) if operation == 'auto' else operation) for path in paths]
+    for specification in specifications:
+        if specification['operation'] == 'compress':
             specification.update(method='delta', q=1, block_size=16384)
-    verb = 'nén' if operation == 'compress' else 'giải nén'
+    operations = {specification['operation'] for specification in specifications}
+    verb = 'nén và giải nén' if len(operations) > 1 else 'nén' if 'compress' in operations else 'giải nén'
     metrics, timelines, runs, observed = [], {}, {}, {}
     for current in ('FCFS', 'SRPT'):
         yield f'**{current}: chuẩn bị CPU** · Cùng workload và arrival time cho cả hai lượt.', '', pd.DataFrame(metrics, columns=METRICS), timelines.get('FCFS'), timelines.get('SRPT'), completion_plot(runs), arrival_plot(arrivals, observed)
@@ -314,7 +327,7 @@ def run_multiuser(pool, paths, workers, operation='compress', arrivals=None):
         metrics.append({'Scheduler': current, **measured})
         for event in state['events']:
             index = ids.index(event['request_id'])
-            event.update(request_order=index, user_color=user_color(index))
+            event.update(request_order=index, user_color=user_color(index), operation=specifications[index]['operation'])
         runs[current] = dict(events=state['events'], rows=rows, started=started)
         duration = max(max(r['completion'] for r in run['rows']) - run['started'] for run in runs.values())
         for name, run in runs.items():
@@ -326,15 +339,15 @@ def run_multiuser(pool, paths, workers, operation='compress', arrivals=None):
 def build_multiuser_tab(server):
     choices, preset = dataset_choices()
 
-    def preview_arrivals(operation, wav_files, sac_files, dataset_files, users, mode, window, seed, manual):
+    def preview_arrivals(files, dataset_files, users, mode, window, seed, manual):
         try:
-            paths = make_workload(dataset_files, users, sac_files if operation == 'decompress' else wav_files, operation)
+            paths = make_workload(dataset_files, users, files)
             arrivals = make_arrivals(users, mode, window, seed, manual)
             return arrival_table(paths, arrivals), arrival_plot(arrivals)
         except (ValueError, OSError) as error:
             return f'<p>{escape(str(error))}</p>', None
 
-    plan, initial_plot = preview_arrivals('compress', [], [], preset, 4, 'Random in time window', 3, 232, '')
+    plan, initial_plot = preview_arrivals([], preset, 4, 'Random in time window', 3, 232, '')
     with gr.Tab('Multi-user Demo'):
         gr.Markdown('### Một workload · Hai cách xếp lịch\nMỗi user một file, một màu. Tất cả cùng chia sẻ một Worker Pool.')
         with gr.Row():
@@ -342,15 +355,12 @@ def build_multiuser_tab(server):
                 with gr.Row():
                     users = gr.Slider(1, 32, value=4, step=1, label='Số user', elem_id='mu-users')
                     workers = gr.Dropdown([1, 2, 4, 8], value=2, label='Số worker')
-                operation = gr.Radio([('Nén WAV', 'compress'), ('Giải nén SAC', 'decompress')],
-                                     value='compress', label='Loại thao tác', elem_id='mu-operation')
-                with gr.Group() as compression_inputs:
-                    wav_uploads = gr.File(label='Upload WAV cần nén', file_types=['.wav'], file_count='multiple', type='filepath', height=120, elem_id='mu-wav-files')
-                    dataset = gr.Dropdown(choices, value=preset, multiselect=True,
-                                          label='Hoặc chọn dataset · dài và ngắn')
-                    gr.Markdown('Ưu tiên file upload; nếu không, dùng dataset.')
-                sac_uploads = gr.File(label='Upload SAC cần giải nén', file_types=['.sac'], file_count='multiple',
-                                      type='filepath', height=140, visible=False, elem_id='mu-sac-files')
+                uploads = gr.File(label='Upload WAV và SAC · có thể chọn chung', file_types=['.wav', '.sac'],
+                                  file_count='multiple', type='filepath', height=120, elem_id='mu-files')
+                gr.Markdown('Mỗi user một thao tác: **WAV → nén**, **SAC → giải nén**. Có thể trộn cả hai trong cùng lượt.')
+                dataset = gr.Dropdown(choices, value=preset, multiselect=True,
+                                      label='Hoặc chọn dataset · dài và ngắn')
+                gr.Markdown('Ưu tiên file upload; nếu không, dùng dataset.')
                 arrival_mode = gr.Dropdown(ARRIVAL_MODES, value='Random in time window', label='Arrival Mode', elem_id='arrival-mode')
                 with gr.Row() as random_controls:
                     window = gr.Number(value=3, minimum=0, label='Time Window (seconds)', elem_id='arrival-window')
@@ -362,7 +372,7 @@ def build_multiuser_tab(server):
                 gr.Markdown('**Arrival Timeline** · Vòng tròn: dự kiến. Mũi tên/ô vuông: thực tế.')
                 arrival_view = gr.Plot(value=initial_plot, show_label=False, elem_id='arrival-timeline')
         compare = gr.Button('Compare FCFS vs SRPT', variant='primary')
-        status = gr.Markdown('Sẵn sàng. FCFS chạy trước, SRPT chạy sau với cùng loại thao tác, file và cấu hình.')
+        status = gr.Markdown('Sẵn sàng. FCFS và SRPT dùng cùng danh sách user, file, thao tác và lịch đến.')
         with gr.Accordion('Tiến độ từng user · hàng đợi và Worker Pool', open=False):
             dashboard = gr.HTML()
         with gr.Row():
@@ -378,30 +388,26 @@ def build_multiuser_tab(server):
         gr.Markdown('Mỗi đoạn màu là một block xử lý thực tế. SRPT ưu tiên file còn ít mẫu nhất tại ranh giới block. '
                     'Throughput tính bằng request/s; latency thấp hơn là tốt hơn. Kết quả phụ thuộc workload và tải máy.')
 
-        operation.change(lambda value: (gr.update(visible=value == 'compress'),
-                                         gr.update(visible=value == 'decompress')),
-                         operation, [compression_inputs, sac_uploads], queue=False)
         arrival_mode.change(lambda value: (gr.update(visible=value == 'Random in time window'),
                                             gr.update(visible=value == 'Manual')),
                             arrival_mode, [random_controls, manual], queue=False)
-        preview_inputs = [operation, wav_uploads, sac_uploads, dataset, users, arrival_mode, window, seed, manual]
+        preview_inputs = [uploads, dataset, users, arrival_mode, window, seed, manual]
         gr.on(triggers=[component.change for component in preview_inputs], fn=preview_arrivals,
               inputs=preview_inputs, outputs=[plan_table, arrival_view], queue=False, show_progress='hidden')
 
-        def compare_run(operation, wav_files, sac_files, dataset_files, users, workers, mode, window, seed, manual):
+        def compare_run(files, dataset_files, users, workers, mode, window, seed, manual):
             try:
-                uploads = sac_files if operation == 'decompress' else wav_files
-                paths = make_workload(dataset_files, users, uploads, operation)
+                paths = make_workload(dataset_files, users, files)
                 arrivals = make_arrivals(users, mode, window, seed, manual)
                 plan = arrival_table(paths, arrivals)
                 for status, html, frame, fcfs, srpt, chart, arrivals_chart in run_multiuser(
-                        server.state.scheduler, paths, workers, operation, arrivals):
+                        server.state.scheduler, paths, workers, arrivals=arrivals):
                     table = frame.to_html(index=False, border=0, classes='comparison-table',
                                           float_format=lambda value: f'{value:.4f}')
                     yield status, html, '<div class="comparison-wrap">' + table + '</div>', fcfs, srpt, chart, arrivals_chart, plan
             except (ValueError, OSError, RuntimeError) as error:
                 raise gr.Error(str(error)) from error
 
-        compare.click(compare_run, [operation, wav_uploads, sac_uploads, dataset, users, workers, arrival_mode, window, seed, manual],
+        compare.click(compare_run, [uploads, dataset, users, workers, arrival_mode, window, seed, manual],
                       [status, dashboard, comparison, fcfs, srpt, completed, arrival_view, plan_table],
                       concurrency_limit=1, concurrency_id='demo_processing')

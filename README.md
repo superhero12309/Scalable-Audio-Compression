@@ -43,14 +43,16 @@ Giữ nguyên sample rate, số frame và số kênh. Lossless bảo toàn PCM; 
 
 ## Tab 2 · Multi-user Demo
 
-Chọn **số user**, **số worker** và **Loại thao tác**, rồi nhấn nút duy nhất **Compare FCFS vs SRPT**:
+Chọn **số user**, **số worker**, upload chung một hoặc nhiều **WAV và SAC**, rồi nhấn nút duy nhất **Compare FCFS vs SRPT**. **Trong cùng một lượt có thể có user nén và user giải nén**; thao tác được xác định riêng theo file của từng user:
 
-- **Nén WAV:** upload một hoặc nhiều WAV cần nén. Nếu có file upload, hệ thống dùng các file này; nếu không, dùng danh sách MUSAN đã chọn.
-- **Giải nén SAC:** upload một hoặc nhiều SAC đã nén. Thuật toán, Q và block size được đọc từ từng SAC; kết quả tải xuống là WAV.
+- **User nhận WAV → nén**, tải kết quả SAC.
+- **User nhận SAC → giải nén**, tải kết quả WAV; thuật toán, Q và block size được đọc từ SAC.
+
+Ví dụ upload `a.wav` và `b.sac`, chọn 4 user: User 1 nén `a.wav`, User 2 giải nén `b.sac`, User 3 nén `a.wav`, User 4 giải nén `b.sac`. Bảng lịch đến hiển thị thêm cột **Thao tác** để kiểm tra trước khi chạy. Nếu không upload, dùng danh sách WAV MUSAN đã chọn như trước.
 
 Workload nén mặc định gồm một bản ghi MUSAN trên 5 phút trước ba file khoảng 1–2 giây. Với cả hai loại, mỗi user gửi một file theo thứ tự chọn; nếu số user lớn hơn số file, danh sách được lặp. File gốc không bị cắt, ghép, resample hoặc kéo dài. Thử **1 worker** để thấy rõ thứ tự, sau đó **2/4 worker** để quan sát xử lý đồng thời.
 
-Workload nén dùng **Delta + Huffman, Q = 1, block size = 16.384**; workload giải nén dùng đúng cấu hình lưu trong SAC. Hệ thống warm-up các worker, chạy **FCFS**, rồi **SRPT** trên cùng loại thao tác, danh sách file, arrival trace và số worker. Mọi user dùng **cùng Scheduler và ProcessPoolExecutor của ứng dụng**, không tạo pool riêng cho từng user.
+Các request nén dùng **Delta + Huffman, Q = 1, block size = 16.384**; request giải nén dùng đúng cấu hình lưu trong SAC. Hệ thống warm-up các worker, chạy **FCFS**, rồi **SRPT** trên cùng danh sách user, thao tác của từng user, file, arrival trace và số worker. Các request nén và giải nén cùng vào một scheduler và một Worker Pool, được điều phối theo block; không tách pool theo user hoặc theo loại thao tác.
 
 **Arrival Mode** có ba lựa chọn:
 
@@ -58,7 +60,7 @@ Workload nén dùng **Delta + Huffman, Q = 1, block size = 16.384**; workload gi
 - **Random in time window:** sinh uniform trong `[0, T]`, sắp theo thời gian và gán file lần lượt cho các user. Chỉ chế độ này hiện **Time Window (seconds)** và **Random Seed**; cùng seed/cấu hình tạo cùng lịch cho cả hai scheduler.
 - **Manual:** nhập một mốc giây cho mỗi user, ví dụ `0, 0.5, 1, 2`. Thứ tự tương ứng User 1, User 2, ...; có thể nhập thời điểm không tăng dần, demo vẫn gửi theo thứ tự arrival.
 
-Bảng **User ID / File name / Arrival time** cập nhật trước khi chạy. Sender chỉ gọi scheduler khi tới mốc đã định; user chưa đến chưa có request trong scheduler. Các user có cùng mốc được gửi cùng một batch. **Arrival Timeline** phân biệt lịch dự kiến với thời điểm tiếp nhận thật của FCFS/SRPT. Tiền xử lý file, dựng bảng Huffman và tải máy có thể làm việc gửi thực tế trễ hơn dự kiến; các mốc thực được ghi lại, không thay bằng timing giả. Bộ gửi lịch đến chỉ là một thread điều phối, không tạo thêm CPU worker pool.
+Bảng **User ID / File name / Thao tác / Arrival time** cập nhật trước khi chạy. Sender chỉ gọi scheduler khi tới mốc đã định; user chưa đến chưa có request trong scheduler. Các user có cùng mốc được gửi cùng một batch. **Arrival Timeline** phân biệt lịch dự kiến với thời điểm tiếp nhận thật của FCFS/SRPT. Tiền xử lý file, dựng bảng Huffman và tải máy có thể làm việc gửi thực tế trễ hơn dự kiến; các mốc thực được ghi lại, không thay bằng timing giả. Bộ gửi lịch đến chỉ là một thread điều phối, không tạo thêm CPU worker pool.
 
 Giao diện hiển thị:
 

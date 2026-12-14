@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from codec import write_wav, read_wav, compress_file, decompress_file
-from multiuser import make_workload, make_arrivals, run_multiuser, request_metrics
+from multiuser import make_workload, make_arrivals, arrival_table, run_multiuser, request_metrics
 from scheduler import Scheduler
 
 
@@ -23,6 +23,7 @@ def test_workload_maps_one_request_per_user_and_rejects_missing_input(tmp_path, 
     packed = tmp_path / 'sample.sac'
     compress_file(path, packed)
     assert make_workload(['../../unused.wav'], 3, uploads=[packed], operation='decompress') == [packed] * 3
+    assert make_workload([], 5, uploads=[path, packed]) == [path, packed, path, packed, path]
     with pytest.raises(ValueError, match='SAC'):
         make_workload([str(path)], 2, operation='decompress')
     with pytest.raises(ValueError):
@@ -168,3 +169,41 @@ def test_arrival_sender_propagates_bad_file_errors_and_exits(tmp_path):
         with pytest.raises(ValueError):
             list(run_multiuser(pool, [source], 1, 'decompress', arrivals=[0]))
     assert not any(thread.name == 'demo-arrivals' for thread in threading.enumerate())
+
+
+@pytest.mark.parametrize('arrivals', [[0, 0, 0, 0], [0, .05, .1, .15]])
+def test_mixed_users_compress_and_decompress_in_one_shared_pool(tmp_path, arrivals):
+    original = np.random.default_rng(10).integers(-2000, 2000, (20001, 2), dtype=np.int16)
+    reference = np.random.default_rng(11).integers(-2000, 2000, (3001, 2), dtype=np.int16)
+    wav, reference_wav, sac = [tmp_path / name for name in ('encode.wav', 'reference.wav', 'decode.sac')]
+    write_wav(wav, original, 16000)
+    write_wav(reference_wav, reference, 16000)
+    compress_file(reference_wav, sac, method='quantized', q=64, block_size=1024)
+    paths = make_workload([], 4, uploads=[wav, sac])
+    plan = arrival_table(paths, arrivals)
+    assert '<th>Thao tác</th>' in plan and 'Nén' in plan and 'Giải nén' in plan
+    with Scheduler(2, output_dir=tmp_path / 'out') as pool:
+        shared_pool = pool._pool
+        updates = list(run_multiuser(pool, paths, 2, arrivals=arrivals))
+        assert pool._pool is shared_pool
+        rows = [r for r in pool.snapshot()['requests'] if r['source'] in (wav.name, sac.name)]
+        assert len(rows) == 8 and all(r['status'] == 'completed' for r in rows)
+        expected_operations = ['compress', 'decompress', 'compress', 'decompress']
+        assert [r['operation'] for r in rows] == expected_operations * 2
+        assert [r['source'] for r in rows[:4]] == [r['source'] for r in rows[4:]]
+        for row in rows:
+            if row['operation'] == 'compress':
+                assert Path(row['output']).suffix == '.sac'
+                restored = tmp_path / f'{row["request_id"]}.wav'
+                decompress_file(row['output'], restored)
+                expected = original
+            else:
+                assert Path(row['output']).suffix == '.wav'
+                restored = row['output']
+                expected = reference.astype(np.int32) // 64 * 64 + 32
+            np.testing.assert_array_equal(read_wav(restored)[0], expected)
+        ids = {r['request_id'] for r in rows}
+        pids = {e['pid'] for e in pool.snapshot()['events'] if e['request_id'] in ids}
+        assert 1 <= len(pids) <= 2
+        assert 'Tải SAC' in updates[-1][1] and 'Tải WAV' in updates[-1][1]
+        assert updates[-1][2].Scheduler.tolist() == ['FCFS', 'SRPT']
