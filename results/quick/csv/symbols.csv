@@ -1,7 +1,7 @@
 file_id,category,method,unique_symbols,entropy_bits_per_symbol
-synthetic_quick_speech_00,speech,huffman,6537,7.9974591086014115
-synthetic_quick_speech_00,speech,delta,1309,6.309054389946376
-synthetic_quick_music_00,music,huffman,9793,13.122988102608122
-synthetic_quick_music_00,music,delta,1142,9.785582701192109
-synthetic_quick_environment_00,environment,huffman,9680,13.104624298258058
-synthetic_quick_environment_00,environment,delta,9413,13.056243342086217
+noise-free-sound-0437,noise,huffman,112,4.310784743150631
+noise-free-sound-0437,noise,delta,117,4.675627774676057
+speech-us-gov-0109,speech,huffman,24144,12.722621597110988
+speech-us-gov-0109,speech,delta,8729,10.733433186296503
+music-rfm-0003,music,huffman,41910,14.619160563472654
+music-rfm-0003,music,delta,17577,12.735632237378965

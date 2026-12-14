@@ -1,4 +1,0 @@
-file_id,category,file_path,duration_seconds,sample_rate_hz,channels,file_size_bytes,source,license,preparation,source_sha256,prepared_sha256,dataset_kind
-synthetic_quick_speech_00,speech,data/speech/synthetic_quick_speech_00.wav,0.3,44100,1,26504,analytic synthetic signal; seed=232,CC0-1.0 (project-generated),generated PCM16,,9736ff27e8d79489c03da37f2e9659208e8b4a67b328a3e21c523ab335569717,synthetic
-synthetic_quick_music_00,music,data/music/synthetic_quick_music_00.wav,0.3,44100,1,26504,analytic synthetic signal; seed=232,CC0-1.0 (project-generated),generated PCM16,,715ec4aa08b552a2103265b650db8d3227bb6a8773f568083261d9e2cccb9b9b,synthetic
-synthetic_quick_environment_00,environment,data/environment/synthetic_quick_environment_00.wav,0.3,44100,1,26504,analytic synthetic signal; seed=232,CC0-1.0 (project-generated),generated PCM16,,7aff9c5a0ab4cd6071e189a4e0d986fb935a8412278ab65076d126a93b62ecc5,synthetic

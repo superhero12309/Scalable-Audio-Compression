@@ -2,6 +2,10 @@ __pycache__/
 .pytest_cache/
 .venv/
 *.pyc
+*.wav
+*.WAV
+*.sac
+*.part
 data/**/*.wav
 data/**/*.zip
 outputs/*

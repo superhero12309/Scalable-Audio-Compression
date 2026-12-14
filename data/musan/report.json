@@ -1,0 +1,49 @@
+{
+  "seed": 232,
+  "repositories": [
+    {
+      "repository": "FluidInference/musan",
+      "revision": "3edcfdf89b56dbe6a395ff29f9c29489e03d1321"
+    },
+    {
+      "repository": "burak-ozenc/dsp-game",
+      "revision": "ac2ed607c95e7489a2cd087870b71e81e746ca54"
+    },
+    {
+      "repository": "alexwengg/musan_mini100",
+      "revision": "2520912a8db50b913b293f7994d512667c69b1e0"
+    },
+    {
+      "repository": "alexwengg/musan_mini50",
+      "revision": "89caa3427b8ac04190f75e5022e0974f452eda39"
+    },
+    {
+      "repository": "alexwengg/musan_mini",
+      "revision": "54ce99dd44add93cec39c4d37bdcc59c7870a849"
+    }
+  ],
+  "file_count": 250,
+  "total_bytes": 1143793852,
+  "target_bytes": [
+    1000000000,
+    2000000000
+  ],
+  "size_target_met": true,
+  "group_counts": {
+    "very_short": 50,
+    "short": 50,
+    "medium": 50,
+    "long": 50,
+    "very_long": 50
+  },
+  "group_shortfalls": {},
+  "category_counts": {
+    "noise": 163,
+    "speech": 54,
+    "music": 33
+  },
+  "download_errors": [],
+  "header_probe_errors": [],
+  "boundaries": "[1,10), [10,30), [30,60), [60,300), [300,900] seconds",
+  "policy": "Never concatenate, crop, resample, upsample, or pad to meet targets."
+}

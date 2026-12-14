@@ -1,22 +1,18 @@
-"""Reproducible real-code experiments. Synthetic signals are labeled explicitly."""
+"""Thí nghiệm tái lập trên WAV MUSAN gốc, đo thực thi CPU thật."""
 from __future__ import annotations
 
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
-import io
 import json
-import math
 import os
 from pathlib import Path
 import platform
-import struct
 import subprocess
 import threading
 import time
-import urllib.parse
-import urllib.request
+import sys
 
 import matplotlib
 matplotlib.use('Agg')
@@ -29,48 +25,8 @@ from codec import (read_wav, write_wav, quality_metrics, BLOCK_SIZES,
 from scheduler import Scheduler
 
 ROOT = Path(__file__).resolve().parent
-CATEGORIES = ('speech', 'music', 'environment')
 SEED = 232
-FSDD_REV = '26eb9aaf76e81b692f806f9140c2d2777410d7a1'
-ESC_REV = '33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6'
-
-
-def fetch(url: str) -> bytes:
-    request = urllib.request.Request(url, headers={'User-Agent': 'CS232-audio-benchmark/1.0'})
-    with urllib.request.urlopen(request, timeout=45) as response:
-        return response.read()
-
-
-def read_aiff_pcm16(raw: bytes) -> tuple[np.ndarray, int]:
-    """Read uncompressed big-endian AIFF for offline dataset preparation only."""
-    if raw[:4] != b'FORM' or raw[8:12] != b'AIFF':
-        raise ValueError('Expected uncompressed AIFF.')
-    position, common, sound = 12, None, None
-    while position + 8 <= len(raw):
-        kind, length = struct.unpack_from('>4sI', raw, position)
-        body = raw[position + 8:position + 8 + length]
-        if kind == b'COMM':
-            common = body
-        elif kind == b'SSND':
-            offset, _ = struct.unpack_from('>II', body)
-            sound = body[8 + offset:]
-        position += 8 + length + length % 2
-    if common is None or sound is None:
-        raise ValueError('Missing AIFF audio chunks.')
-    channels, frames, depth = struct.unpack_from('>hIh', common)
-    exponent, mantissa = struct.unpack_from('>HQ', common, 8)
-    rate = round(math.ldexp(mantissa, (exponent & 0x7fff) - 16383 - 63))
-    if depth != 16 or channels not in (1, 2) or len(sound) < frames * channels * 2:
-        raise ValueError('Unsupported AIFF PCM format.')
-    return np.frombuffer(sound[:frames * channels * 2], dtype='>i2').reshape(frames, channels).astype(np.int16), rate
-
-
-def resample_offline(samples: np.ndarray, old_rate: int, new_rate: int = 44100) -> np.ndarray:
-    """Linear interpolation for controlled preparation; never called by the codec."""
-    mono = samples.astype(np.float64).mean(axis=1)
-    count = max(1, round(len(mono) * new_rate / old_rate))
-    converted = np.interp(np.arange(count) * old_rate / new_rate, np.arange(len(mono)), mono)
-    return np.clip(np.rint(converted), -32768, 32767).astype(np.int16)[:, None]
+from dataset import prepare_dataset as prepare_musan
 
 
 def synthetic_audio(category: str, seconds: float, rate: int, seed: int) -> np.ndarray:
@@ -88,72 +44,20 @@ def synthetic_audio(category: str, seconds: float, rate: int, seed: int) -> np.n
     return np.clip(signal * 18000, -32768, 32767).astype(np.int16)[:, None]
 
 
-def prepare_dataset(kind: str, quick: bool = False) -> pd.DataFrame:
-    """Download small public subsets or generate clearly marked synthetic inputs."""
-    data = ROOT / 'data'
-    cache = data / 'source_cache'
-    cache.mkdir(parents=True, exist_ok=True)
-    if kind == 'public':
-        notice = data / 'ESC-50-LICENSE.txt'
-        if not notice.exists():
-            notice.write_bytes(fetch(f'https://raw.githubusercontent.com/karolpiczak/ESC-50/{ESC_REV}/LICENSE'))
-    manifest_path = data / f'{kind}_{"quick" if quick else "full"}_manifest.csv'
-    if manifest_path.exists():
-        manifest = pd.read_csv(manifest_path)
-        if all((ROOT / p).exists() for p in manifest.file_path):
-            return manifest
-    count = 1 if quick else 10
-    esc_rows = None
-    if kind == 'public':
-        esc_rows = pd.read_csv(io.BytesIO(fetch(f'https://raw.githubusercontent.com/karolpiczak/ESC-50/{ESC_REV}/meta/esc50.csv')))
-        esc_rows = esc_rows[esc_rows.esc10].head(count)
-    rows = []
-    for category in CATEGORIES:
-        for index in range(count):
-            seconds = .3 if quick else 10 + index
-            source, license_name, preparation = 'analytic synthetic signal; seed=232', 'CC0-1.0 (project-generated)', 'generated PCM16'
-            digest = ''
-            if kind == 'synthetic':
-                samples = synthetic_audio(category, seconds, 44100, SEED + index)
-            else:
-                if category == 'speech':
-                    source = f'https://raw.githubusercontent.com/Jakobovski/free-spoken-digit-dataset/{FSDD_REV}/recordings/{index}_jackson_0.wav'
-                    license_name = 'CC BY-SA 4.0; Zohar Jackson et al., FSDD'
-                elif category == 'environment':
-                    source = f'https://raw.githubusercontent.com/karolpiczak/ESC-50/{ESC_REV}/audio/{esc_rows.iloc[index].filename}'
-                    license_name = 'CC BY 3.0 (ESC-10 subset); Karol J. Piczak / original Freesound creators; see ESC-50 LICENSE'
-                else:
-                    note = ['C4', 'D4', 'E4', 'F4', 'G4', 'A4', 'B4', 'C5', 'D5', 'E5'][index]
-                    source = 'https://theremin.music.uiowa.edu/' + urllib.parse.quote(f'sound files/MIS/Piano_Other/piano/Piano.ff.{note}.aiff')
-                    license_name = 'Iowa MIS permission: use in any project without restrictions; Lawrence Fritts (no standard SPDX license)'
-                cached = cache / (hashlib.sha256(source.encode()).hexdigest() + ('.aiff' if category == 'music' else '.wav'))
-                if not cached.exists():
-                    cached.write_bytes(fetch(source))
-                raw = cached.read_bytes()
-                digest = hashlib.sha256(raw).hexdigest()
-                original, rate = read_aiff_pcm16(raw) if category == 'music' else read_wav(cached)
-                samples = resample_offline(original, rate)
-                target = round(seconds * 44100)
-                samples = np.tile(samples, (math.ceil(target / len(samples)), 1))[:target]
-                preparation = f'Offline mono average; linear {rate}->44100 Hz; repeat/crop to {seconds}s. Musical single notes, not complete songs.'
-            # Stereo fixtures preserve two distinct channels through the actual codec.
-            if index == count - 1 and not quick:
-                samples = np.column_stack((samples[:, 0], np.roll(samples[:, 0], 17)))
-                preparation += '; stereo fixture: right channel shifted 17 samples'
-            file_id = f'{kind}_{"quick_" if quick else ""}{category}_{index:02d}'
-            path = data / category / f'{file_id}.wav'
-            path.parent.mkdir(parents=True, exist_ok=True)
-            write_wav(path, samples, 44100)
-            rows.append(dict(file_id=file_id, category=category, file_path=path.relative_to(ROOT).as_posix(),
-                             duration_seconds=len(samples) / 44100, sample_rate_hz=44100,
-                             channels=samples.shape[1], file_size_bytes=path.stat().st_size,
-                             source=source, license=license_name, preparation=preparation,
-                             source_sha256=digest, prepared_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-                             dataset_kind=kind))
-            print(f'Prepared {file_id}', flush=True)
-    manifest = pd.DataFrame(rows)
-    manifest.to_csv(manifest_path, index=False)
-    return manifest
+def prepare_dataset(kind='musan', quick=False):
+    return prepare_musan()
+
+
+def scheduling_workload(manifest):
+    short = manifest[manifest.duration_group == 'very_short'].sort_values('file_id')
+    long = manifest[manifest.duration_group == 'very_long'].sort_values('file_id')
+    if short.empty or long.empty:
+        raise ValueError('Workload cần cả very_short và very_long; xem data/musan/report.md.')
+    # Original paths only. Start long, then short to expose head-of-line waiting.
+    rows = [long.iloc[0], short.iloc[0]]
+    remaining = manifest[~manifest.file_id.isin([r.file_id for r in rows])].sort_values('file_id')
+    rows.extend(row for _, row in remaining.iterrows())
+    return [(ROOT / row.file_path, row.duration_group) for row in rows]
 
 
 def machine_info() -> dict:
@@ -184,6 +88,25 @@ def machine_info() -> dict:
 
 
 def save_figure(figure, directory: Path, name: str):
+    labels = {'Category': 'Loại âm thanh', 'Compression ratio (WAV/SAC)': 'Tỷ lệ nén (WAV/SAC)',
+              'Encoding (s)': 'Thời gian nén (giây)', 'Decoding (s)': 'Thời gian giải nén (giây)',
+              'Quantization step Q': 'Bước lượng tử Q', 'Mean SNR (dB)': 'SNR trung bình (dB)',
+              'Mean compression ratio (WAV/SAC)': 'Tỷ lệ nén trung bình (WAV/SAC)',
+              'Execution (s)': 'Thời gian thực thi (giây)', 'Throughput (MB/s)': 'Thông lượng (MB/s)',
+              'Speedup (T1/Tp)': 'Tăng tốc (T1/Tp)', 'Parallel efficiency': 'Hiệu suất song song',
+              'Worker count': 'Số worker', 'Samples per block': 'Số mẫu mỗi block',
+              'Metadata overhead (bytes)': 'Dung lượng metadata (byte)',
+              'Average response (s)': 'Phản hồi trung bình (giây)', 'P95 response (s)': 'Phản hồi P95 (giây)',
+              'Throughput (requests/s)': 'Thông lượng (yêu cầu/giây)', 'Data throughput (MB/s)': 'Thông lượng (MB/s)',
+              'Concurrent requests': 'Số yêu cầu', 'Request ordinal': 'Thứ tự yêu cầu',
+              'Response (s)': 'Thời gian phản hồi (giây)', 'Duration group': 'Nhóm thời lượng',
+              'MSE (PCM units squared)': 'MSE (đơn vị PCM bình phương)',
+              'unique symbols': 'Số symbol khác nhau', 'entropy bits per symbol': 'Entropy (bit/symbol)',
+              'Symbol value': 'Giá trị symbol', 'Count': 'Số lượng', 'PCM values': 'Giá trị PCM', 'Delta values': 'Giá trị delta'}
+    for axis in figure.axes:
+        axis.set(xlabel=labels.get(axis.get_xlabel(), axis.get_xlabel()),
+                 ylabel=labels.get(axis.get_ylabel(), axis.get_ylabel()),
+                 title=labels.get(axis.get_title(), axis.get_title()))
     directory.mkdir(parents=True, exist_ok=True)
     figure.savefig(directory / f'{name}.png', dpi=220, bbox_inches='tight')
     svg = directory / f'{name}.svg'
@@ -225,6 +148,8 @@ def block_seconds(pool, request_id) -> float:
 
 
 def codec_experiment(manifest, lossy: bool, repeats: int, quick: bool, out: Path):
+    if quick:
+        manifest = manifest.sort_values('duration_seconds').groupby('category', sort=True).head(1).reset_index(drop=True)
     rows, symbol_rows = [], []
     methods = ('quantized', 'quantized_delta') if lossy else ('huffman', 'delta')
     qs = (1, 64, 1024) if quick else (1, 16, 64, 256, 1024, 4096)
@@ -298,7 +223,13 @@ def codec_experiment(manifest, lossy: bool, repeats: int, quick: bool, out: Path
 
 def parallel_experiment(manifest, repeats, quick, out):
     rows = []
-    sources = [ROOT / path for path in manifest.file_path]
+    eligible = manifest[manifest.duration_seconds > 300]
+    if quick:
+        eligible = eligible.sort_values('duration_seconds').head(1)
+    if eligible.empty:
+        raise ValueError('Thí nghiệm song song cần file gốc dài hơn 5 phút.')
+    sources = [ROOT / path for path in eligible.file_path]
+    eligible.to_csv(out / 'parallel_manifest.csv', index=False)
     total_bytes = sum(p.stat().st_size for p in sources)
     configurations = [('parallel', p, 16384) for p in ([1, 2] if quick else [1, 2, 4, 8])]
     configurations += [('block_size', 2, b) for b in ([1024, 16384] if quick else BLOCK_SIZES)]
@@ -335,31 +266,20 @@ def parallel_experiment(manifest, repeats, quick, out):
 
 def scheduling_experiment(manifest, repeats, quick, out):
     """Same fixed source/arrival traces for both policies, measured on real workers."""
-    workload = []
-    # Offline 8 kHz controls the cost of long 120s fixtures; codec does not resample.
-    for index, (group, duration) in enumerate(zip(('short', 'medium', 'long'),
-                                                ((.2, .5, 1.2) if quick else (5, 20, 120)))):
-        source = ROOT / manifest.iloc[index % len(manifest)].file_path
-        samples, rate = read_wav(source)
-        mono = resample_offline(samples, rate, 8000)
-        target = round(duration * 8000)
-        values = np.tile(mono, (math.ceil(target / len(mono)), 1))[:target]
-        path = out / 'work' / f'scheduling_{group}.wav'
-        write_wav(path, values, 8000)
-        workload.append((path, group))
-    counts = [1, 4] if quick else [1, 2, 4, 8, 16, 32]
+    workload = scheduling_workload(manifest)
+    counts = [2, 4] if quick else [2, 4, 8, 16, 32]
     aggregate, per_request, events, traces = [], [], [], []
     workers = 2
     for count in counts:
         rng = np.random.default_rng(SEED + count)
         # Always include a long request followed by shorter requests.
-        selection = [2, 0, 1] + rng.integers(0, 3, max(0, count - 3)).tolist()
+        selection = [0, 1] + rng.integers(0, len(workload), max(0, count - 2)).tolist()
         selection = selection[:count]
         for arrival_kind in ('burst', 'dynamic'):
             offsets = np.zeros(count) if arrival_kind == 'burst' else np.r_[0, np.cumsum(rng.uniform(.01, .04, count - 1))]
             for index, (item, offset) in enumerate(zip(selection, offsets)):
                 traces.append(dict(concurrent_requests=count, arrival_kind=arrival_kind, ordinal=index,
-                                   source=str(workload[item][0].relative_to(out)), duration_group=workload[item][1], planned_offset_seconds=offset))
+                                   source=str(workload[item][0].relative_to(ROOT)), duration_group=workload[item][1], planned_offset_seconds=offset))
             for policy in ('FCFS', 'SRPT'):
                 with Scheduler(workers, policy, out / 'work') as pool:
                     warmup(pool, out / 'work')
@@ -485,11 +405,11 @@ def markdown_table(frame: pd.DataFrame) -> str:
 
 
 def summarize(out: Path, config: dict):
-    paragraphs = ['# Measured experimental results',
-                  f'Mode: **{config["mode"]}**. Dataset: **{config["dataset_kind"]}**, {config["file_count"]} files. Repetitions: {config["repeats"]}; separate warm-up excluded.',
-                  'Inputs are prepared derivatives: repeated/cropped digit speech, isolated piano notes, and environmental clips for public data. Synthetic runs are analytic fixtures, not real-world recordings. See manifest for exact provenance. Results do not establish performance on natural long-form music or speech. Linear interpolation from 8 kHz speech to 44.1 kHz introduces local correlation and can favor delta coding; repeated clips and channel averaging also change symbol distributions. Native-rate and natural continuous recordings are useful follow-up controls.',
-                  f'Hardware: {config["machine"]["cpu"]}; {config["machine"]["logical_cores"]} logical cores; RAM {config["machine"]["ram_bytes"]} bytes; {config["machine"]["os"]}; Python {config["machine"]["python"]}.',
-                  'Times use perf_counter. Encoding/decoding seconds include preparation, dispatch, IPC and assembly. Worker seconds sum execution spans only. Response includes preparation and queueing, excluding HTTP upload/client download. Parallel warm-ups exclude process startup. MB = 1,000,000 bytes. Error bars are omitted; raw repetitions are retained for variability analysis. Measurements came from this development session, not an otherwise idle isolated host; background activity and thermal effects can affect timings.']
+    paragraphs = ['# Kết quả thí nghiệm đã đo',
+                  f'Chế độ: **{config["mode"]}**. Dataset: **{config["dataset_kind"]}**, manifest {config["file_count"]} file. Số lượt đo: {config["repeats"]}; loại thời gian warm-up. Chế độ quick chỉ đo một phần manifest; xem file_id trong CSV.',
+                  'Dữ liệu MUSAN giữ nguyên WAV, mẫu PCM, thời lượng và tần số lấy mẫu. Nguồn và mã SHA256 nằm trong manifest. Các nhóm thiếu được ghi trong data/musan/report.md.',
+                  f'Phần cứng: {config["machine"]["cpu"]}; {config["machine"]["logical_cores"]} nhân logic; RAM {config["machine"]["ram_bytes"]} byte; {config["machine"]["os"]}; Python {config["machine"]["python"]}.',
+                  'Đo bằng perf_counter. Mã hóa/giải mã gồm chuẩn bị, điều phối, IPC và ghép kết quả. Worker seconds chỉ cộng thời gian chạy block. Response gồm chờ hàng đợi, không gồm truyền HTTP. Warm-up loại chi phí khởi tạo tiến trình. MB = 1.000.000 byte. Lưu từng lượt đo để phân tích biến động; tải nền và nhiệt độ có thể ảnh hưởng kết quả.']
     for name, keys, metrics in [
         ('lossless', ['category', 'method'], ['compression_ratio', 'encoding_seconds', 'decoding_seconds', 'accuracy_pct']),
         ('lossy', ['method', 'q'], ['compression_ratio', 'mse', 'snr_db']),
@@ -500,60 +420,61 @@ def summarize(out: Path, config: dict):
         if not path.exists():
             continue
         frame = pd.read_csv(path)
-        paragraphs.extend([f'## {name.replace("_", " ").title()} (means across repetitions/files)',
+        titles = dict(lossless='Nén không mất mát', lossy='Nén có mất mát', parallel='Xử lý song song', block_size='Kích thước block', scheduling='Lập lịch yêu cầu')
+        paragraphs.extend([f'## {titles[name]} — trung bình các lượt đo và file',
                            markdown_table(frame.groupby(keys)[metrics].mean().reset_index())])
         if name == 'lossless':
             means = frame.groupby('method').compression_ratio.mean()
-            paragraphs.append(f'Delta mean CR = {means["delta"]:.4f}; Huffman mean CR = {means["huffman"]:.4f}. All lossless outputs exact: {bool(frame.exact_match.all())}. Frequency table overhead can make SAC larger than WAV; CR below 1 is expansion.')
+            paragraphs.append(f'CR trung bình delta = {means["delta"]:.4f}; Huffman = {means["huffman"]:.4f}. Mọi đầu ra lossless chính xác: {bool(frame.exact_match.all())}. Metadata có thể khiến SAC lớn hơn WAV; CR < 1 nghĩa là tăng dung lượng.')
             symbols_path = out / 'csv' / 'symbols.csv'
             if symbols_path.exists():
                 symbols = pd.read_csv(symbols_path)
-                paragraphs.extend(['Observed symbol distributions (means per file, before Huffman):',
+                paragraphs.extend(['Phân bố symbol quan sát được (trung bình từng file, trước Huffman):',
                                    markdown_table(symbols.groupby(['category', 'method'])[['unique_symbols', 'entropy_bits_per_symbol']].mean().reset_index())])
             frame['metadata_pct'] = 100 * frame.metadata_bytes / frame.compressed_bytes
-            paragraphs.extend(['Metadata as a percentage of complete SAC size:',
+            paragraphs.extend(['Tỷ lệ metadata trong toàn bộ SAC (%):',
                                markdown_table(frame.groupby(['category', 'method']).metadata_pct.mean().reset_index()),
-                               'Compare symbol entropy with codebook cost: a lower-entropy residual stream can also reduce the number of distinct symbols and hence frequency-table bytes. Global empirical entropy is descriptive; Huffman trees are built per block, so it is not itself the measured packed file size.'])
+                               'Đối chiếu entropy với chi phí codebook: ít symbol khác nhau có thể giảm bảng tần suất. Entropy toàn file chỉ mang tính mô tả; cây Huffman được dựng riêng từng block.'])
         if name == 'lossy':
-            paragraphs.append('Quantized and quantized-delta reconstructions were compared sample by sample at every Q. They match. CR depends on both transformed symbol distribution and table overhead; delta is not assumed to win.')
+            paragraphs.append('Đã đối chiếu từng mẫu khôi phục của quantized và quantized-delta tại cùng Q: khớp nhau. CR phụ thuộc phân bố symbol và metadata; không mặc định delta tốt hơn.')
             paired = frame[frame.method == 'quantized'].merge(frame[frame.method == 'quantized_delta'],
                                                             on=['file_id', 'q', 'repeat'], suffixes=('_plain', '_delta'))
             wins = int((paired.compression_ratio_delta > paired.compression_ratio_plain).sum())
             ties = int((paired.compression_ratio_delta == paired.compression_ratio_plain).sum())
-            paragraphs.append(f'Across {len(paired)} paired file/Q/repetition measurements, quantized-delta had higher CR in {wins}, equal CR in {ties}, and lower CR in {len(paired) - wins - ties}. These are dataset-specific observations, not a guarantee.')
+            paragraphs.append(f'Trong {len(paired)} cặp file/Q/lượt đo, quantized-delta có CR cao hơn ở {wins}, bằng ở {ties}, thấp hơn ở {len(paired) - wins - ties} cặp. Kết luận chỉ áp dụng dữ liệu đã đo.')
         if name == 'parallel':
             means = frame.groupby('workers').execution_seconds.mean()
-            paragraphs.append(f'Fastest tested count: {int(means.idxmin())} workers (mean {means.min():.4f} s). Python process overhead, IPC, serialization and serial preparation/assembly limit scaling; measured speedup may be below 1.')
+            paragraphs.append(f'Cấu hình nhanh nhất đã thử: {int(means.idxmin())} worker, trung bình {means.min():.4f} giây. Chi phí tiến trình, IPC và phần tuần tự giới hạn mở rộng; speedup có thể dưới 1.')
         if name == 'scheduling':
             requests = pd.read_csv(out / 'csv' / 'requests.csv')
-            paragraphs.extend(['Long-request response (s), averaged across counts and repetitions:',
-                               markdown_table(requests[requests.duration_group == 'long'].groupby(['arrival_kind', 'policy']).response_seconds.mean().reset_index()),
-                               'SRPT is a sample-count block-boundary approximation with two workers. Workloads are repeated/cropped to 5, 20 and 120 s at 8 kHz in full mode (scaled smoke durations in quick mode). Burst requests register together; dynamic arrival deadlines are paced, with actual arrivals retained. No artificial worker delay is used. Compare each policy at the same count and trace; do not interpret aggregated averages as a universal SRPT advantage.'])
-    paragraphs += ['## Reproduce', 'See config.json, manifest.csv, csv/arrival_trace.csv, raw request/block events and CSV repetitions. Figures are generated from these CSVs. Full configurations differ from quick mode; results directories should remain separate.']
+            paragraphs.extend(['Phản hồi yêu cầu rất dài (giây), trung bình các cấu hình/lượt đo:',
+                               markdown_table(requests[requests.duration_group == 'very_long'].groupby(['arrival_kind', 'policy']).response_seconds.mean().reset_index()),
+                               'SRPT ưu tiên số mẫu chưa hoàn tất tại ranh giới block. Hai chính sách dùng cùng file gốc và lịch đến dự kiến; không cắt, ghép hoặc đổi tần số lấy mẫu. Lịch đến thực tế được ghi lại.'])
+    paragraphs += ['## Tái lập', 'Xem config.json, manifest.csv, csv/arrival_trace.csv, sự kiện và CSV từng lượt. Biểu đồ sinh từ CSV. Lưu riêng kết quả full và quick.']
     (out / 'summary.md').write_text('\n\n'.join(paragraphs) + '\n', encoding='utf-8')
 
 
 def main():
+    sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--experiment', choices=['lossless', 'lossy', 'parallel', 'scheduling', 'all'], default='all')
-    parser.add_argument('--quick', action='store_true', help='Three 0.3 s files and reduced configurations; smoke test only.')
-    parser.add_argument('--dataset', choices=['synthetic', 'public'], help='Default: synthetic for quick, public for full.')
+    parser.add_argument('--quick', action='store_true', help='Ít cấu hình và file hơn; vẫn giữ nguyên thời lượng WAV.')
+    parser.add_argument('--dataset', choices=['musan'], default='musan', help='MUSAN gốc, giữ nguyên WAV.')
     parser.add_argument('--prepare-only', action='store_true')
-    parser.add_argument('--manifest', type=Path, help='Use an existing manifest with file paths relative to project root.')
+    parser.add_argument('--manifest', type=Path, help='Manifest có đường dẫn WAV tính từ gốc dự án.')
     parser.add_argument('--repeats', type=int, default=3)
-    parser.add_argument('--output', type=Path, help='Default results/, results/quick/, or a separate synthetic-full/public-quick directory.')
+    parser.add_argument('--output', type=Path, help='Mặc định: results/musan hoặc results/quick.')
     args = parser.parse_args()
     if args.repeats < 3:
         parser.error('Use at least 3 measured repetitions.')
-    kind = args.dataset or ('synthetic' if args.quick else 'public')
+    kind = 'musan'
     manifest = pd.read_csv(args.manifest) if args.manifest else prepare_dataset(kind, args.quick)
     if manifest.empty:
         parser.error('Benchmark manifest must contain at least one audio file.')
     if args.prepare_only:
         print(f'Prepared {len(manifest)} files. WAVs remain outside Git.')
         return
-    default_output = (ROOT / 'results' / ('quick' if kind == 'synthetic' else 'public-quick') if args.quick else
-                      ROOT / 'results' / 'synthetic-full' if kind == 'synthetic' else ROOT / 'results')
+    default_output = ROOT / 'results' / ('quick' if args.quick else 'musan')
     out = (args.output or default_output).resolve()
     for directory in ('csv', 'figures', 'work', 'listening'):
         (out / directory).mkdir(parents=True, exist_ok=True)
