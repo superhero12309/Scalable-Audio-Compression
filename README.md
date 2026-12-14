@@ -21,10 +21,10 @@ Nếu đã có dataset cục bộ, bỏ qua `python dataset.py`. Dataset chưa c
 
 ## Tab 1 · Audio Compression
 
-1. Upload **WAV PCM signed 16-bit, mono hoặc stereo**.
-2. Chọn **Huffman**, **Delta + Huffman**, hoặc **Uniform Quantization + Huffman**.
-3. Ở phần **Compression**, nhấn **Compress** để nén, nghe Original Audio và tải SAC. Bước này chỉ nén, không tự giải nén.
-4. Ở phần **Restore**, dùng SAC vừa nén được điền sẵn hoặc upload SAC đã lưu, rồi nhấn **Restore**. Nghe Restored Audio và tải WAV khôi phục; không cần WAV gốc hoặc chọn lại thuật toán.
+Chọn **Loại thao tác**; giao diện chỉ hiện phần đang dùng và giữ lại dữ liệu khi đổi loại.
+
+1. **Nén:** upload WAV PCM signed 16-bit mono/stereo, chọn **Huffman**, **Delta + Huffman** hoặc **Uniform Quantization + Huffman**, rồi nhấn **Nén**. Nghe Original Audio và tải SAC; không tự giải nén.
+2. **Giải nén:** dùng SAC vừa nén được điền sẵn hoặc upload SAC đã lưu, rồi nhấn **Giải nén**. Nghe Restored Audio và tải WAV khôi phục; không cần WAV gốc hoặc chọn lại thuật toán.
 
 Hai phương pháp đầu giữ nguyên mẫu PCM. Phương pháp lossy là **PCM → Uniform Quantization → Huffman**, dùng **Q = 64**, có mất mát và không thêm bước Delta. Block size mặc định **16.384 mẫu/kênh**. Phương pháp `quantized_delta` cũ chỉ giữ cho tương thích API/file và thí nghiệm lịch sử.
 

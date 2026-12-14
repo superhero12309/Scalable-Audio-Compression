@@ -93,26 +93,32 @@ def build_demo(server: FastAPI) -> gr.Blocks:
                 '<h1>Scalable Audio Compression</h1>'
                 '<p>Nén âm thanh theo block. Khám phá cách nhiều user chia sẻ một Worker Pool.</p></div>')
         with gr.Tab('Audio Compression'):
-            with gr.Row(equal_height=True):
-                with gr.Column(min_width=280):
-                    gr.Markdown('### 1 · Compression\nWAV → SAC')
-                    upload = gr.File(label='Upload audio · WAV PCM16', file_types=['.wav'], type='filepath', height=130)
-                    method = gr.Dropdown(DEMO_METHODS, value='delta', label='Thuật toán')
-                    gr.Markdown('Hai chế độ lossless giữ nguyên mẫu âm thanh. Chế độ lossy dùng Q = 64.')
-                    original = gr.Audio(label='Original Audio', type='filepath', interactive=False, buttons=[])
-                    run = gr.Button('Compress', variant='primary')
-                    packed = gr.File(label='Download compressed · SAC', interactive=False, height=90)
-                with gr.Column(min_width=280):
-                    gr.Markdown('### 2 · Restore\nSAC → WAV')
-                    sac = gr.File(label='Upload SAC · hoặc dùng file vừa nén', file_types=['.sac'],
-                                  type='filepath', height=130)
-                    gr.Markdown('Thuật toán được đọc từ file SAC. Nhấn Restore để khôi phục âm thanh.')
-                    restore_button = gr.Button('Restore', variant='primary')
-                    restored = gr.Audio(label='Restored Audio', type='filepath', interactive=False, buttons=[])
-                    decoded = gr.File(label='Download restored · WAV', interactive=False, height=90)
-                    restore_time = gr.Markdown()
-            cards = gr.HTML(metric_cards())
-            gr.Markdown('Processing Time đo riêng bước nén. Compression Ratio = WAV / SAC; nhỏ hơn 1× nghĩa là file nén lớn hơn file gốc.')
+            operation = gr.Radio(['Nén', 'Giải nén'], value='Nén', label='Loại thao tác')
+            with gr.Group() as compression_panel:
+                gr.Markdown('### Nén âm thanh · WAV → SAC')
+                with gr.Row():
+                    with gr.Column(min_width=280):
+                        upload = gr.File(label='Upload audio · WAV PCM16', file_types=['.wav'], type='filepath', height=130)
+                        method = gr.Dropdown(DEMO_METHODS, value='delta', label='Thuật toán')
+                        gr.Markdown('Hai chế độ lossless giữ nguyên mẫu âm thanh. Chế độ lossy dùng Q = 64.')
+                        run = gr.Button('Nén', variant='primary')
+                    with gr.Column(min_width=280):
+                        original = gr.Audio(label='Original Audio', type='filepath', interactive=False, buttons=[])
+                        packed = gr.File(label='Download compressed · SAC', interactive=False, height=90)
+                cards = gr.HTML(metric_cards())
+                gr.Markdown('Chọn loại **Giải nén** để khôi phục file vừa nén. Processing Time đo riêng bước nén; CR = WAV / SAC.')
+            with gr.Group(visible=False) as restore_panel:
+                gr.Markdown('### Giải nén âm thanh · SAC → WAV')
+                with gr.Row():
+                    with gr.Column(min_width=280):
+                        sac = gr.File(label='Upload SAC · hoặc dùng file vừa nén', file_types=['.sac'],
+                                      type='filepath', height=130)
+                        gr.Markdown('Thuật toán được đọc từ file SAC. Không cần WAV gốc.')
+                        restore_button = gr.Button('Giải nén', variant='primary')
+                    with gr.Column(min_width=280):
+                        restored = gr.Audio(label='Restored Audio', type='filepath', interactive=False, buttons=[])
+                        decoded = gr.File(label='Download restored · WAV', interactive=False, height=90)
+                        restore_time = gr.Markdown()
 
             def preview(path):
                 return path, None, metric_cards()
@@ -130,6 +136,9 @@ def build_demo(server: FastAPI) -> gr.Blocks:
                 except (ValueError, OSError, TimeoutError) as error:
                     raise gr.Error(str(error)) from error
 
+            operation.change(lambda value: (gr.update(visible=value == 'Nén'),
+                                             gr.update(visible=value == 'Giải nén')),
+                             operation, [compression_panel, restore_panel], queue=False)
             upload.change(preview, upload, [original, packed, cards], queue=False)
             sac.change(lambda: (None, None, ''), outputs=[restored, decoded, restore_time], queue=False)
             run.click(compress, [upload, method], [packed, cards, sac],
