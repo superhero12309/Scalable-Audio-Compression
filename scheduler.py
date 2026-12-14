@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
+from itertools import islice
 import multiprocessing
 import os
 from pathlib import Path
@@ -215,14 +216,28 @@ class Scheduler:
                         response_seconds=(request.completion - request.arrival if request.completion is not None else None),
                         output=request.output if request.status == 'completed' else None, **request.stats)
 
-    def snapshot(self) -> dict:
+    def snapshot(self, request_ids=None, include_queue=False, queue_limit=24) -> dict:
+        """Copy state under one lock; queue preview follows current dispatch priority."""
         with self._condition:
-            return dict(policy=self.policy, workers=self.workers,
-                        requests=[self.status(key) for key in self.requests],
+            scope = set(request_ids) if request_ids is not None else set(self.requests)
+            state = dict(policy=self.policy, workers=self.workers,
+                        requests=[self.status(key) for key in self.requests if key in scope],
                         worker_status=[dict(slot=slot, request_id=self._running[slot][1],
                                             block=self._running[slot][2]) if slot in self._running
                                        else dict(slot=slot, request_id=None, block=None) for slot in range(self.workers)],
-                        events=[event.copy() for event in self.events])
+                        events=[event.copy() for event in self.events if event['request_id'] in scope])
+            if include_queue:
+                pending = sorted((r for r in self.requests.values() if r.request_id in scope and r.jobs),
+                                 key=lambda r: priority_key(self.policy, r.arrival, r.remaining_samples, r.sequence))
+                queue = []
+                for request in pending:
+                    for index, arguments in islice(request.jobs, max(0, queue_limit - len(queue))):
+                        channel, block_id = (arguments[1:3] if request.operation == 'compress'
+                                             else BLOCK_HEADER.unpack_from(arguments[0])[:2])
+                        queue.append(dict(request_id=request.request_id, block=index,
+                                          channel=channel, block_id=block_id))
+                state.update(task_queue=queue, pending_blocks=sum(len(r.jobs) for r in pending))
+            return state
 
     def wait(self, request_id: str, timeout: float = 300) -> dict:
         deadline = time.perf_counter() + timeout

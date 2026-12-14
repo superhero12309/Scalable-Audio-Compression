@@ -59,6 +59,27 @@ Mục tiêu khoảng **250 file, 1–2 GB**. Nếu không đạt, chương trìn
 
 Bắt đầu với **1 worker, 4 yêu cầu, khoảng cách đến 0 giây** để thấy rõ hàng đợi, sau đó thử 2/4 worker. Mỗi màu timeline là một yêu cầu; mỗi hàng là một worker. Block lớn giảm metadata nhưng làm điểm chuyển lịch thưa hơn.
 
+## Multi-user Demo — trình bày nhanh
+
+Mở tab **Multi-user Demo**, giữ bộ MUSAN mặc định gồm **một file trên 5 phút và ba file rất ngắn**. Có thể thay bằng upload nhiều WAV hoặc tự chọn file từ dataset. Nếu dùng cả hai, file upload đứng trước. Chọn số user, worker, block size, thuật toán và scheduler, rồi nhấn **Start**. Mỗi user gửi một yêu cầu độc lập; nếu số user lớn hơn số file, danh sách file được lặp theo thứ tự.
+
+Màn hình thể hiện một luồng duy nhất **Hàng đợi → Worker đang xử lý → Tiến độ từng user → Hoàn tất**. Mỗi user giữ cùng một màu ở mọi phần và cả hai timeline. Khi request hoàn tất, bấm **Tải SAC của user này** ngay trong ô Hoàn tất.
+
+Nhấn **Compare FCFS vs SRPT** để chạy lần lượt hai chính sách trên **cùng file gốc, thứ tự user, số worker, thuật toán, Q và block size**. Bảng kết quả hiển thị:
+
+| Chỉ số | Cách đo |
+| --- | --- |
+| Tổng thời gian | Từ lúc bắt đầu gửi batch đến khi file cuối hoàn tất, gồm chuẩn bị đầu vào |
+| Thông lượng MB/s | Tổng byte WAV của mọi request / tổng thời gian / 1.000.000 |
+| Latency trung bình | Trung bình thời điểm hoàn tất trừ thời điểm tiếp nhận của từng request |
+| P95 latency | Phân vị 95 của latency từng request, tính từ giá trị chưa làm tròn |
+
+Hai **Worker Timeline** đặt cạnh nhau; mỗi đoạn màu là thời gian thực thi một block. Hai biểu đồ dùng cùng mốc tương đối bắt đầu gửi workload; khoảng trống đầu thể hiện chuẩn bị/điều phối. Chỉ số không gồm warm-up, vẽ biểu đồ hay tải file. Thử **1 worker** để thấy rõ ảnh hưởng thứ tự, rồi tăng lên **2/4 worker** để quan sát xử lý đồng thời.
+
+Tab dùng đúng Scheduler và ProcessPoolExecutor chung của API, không tạo engine hoặc pool riêng. Các request được đăng ký thành một batch trước khi dispatch để mọi user cùng có mặt trong hàng đợi. Hàng đợi hiển thị tối đa **24 block chờ** theo ưu tiên tại thời điểm snapshot; tổng block vẫn được ghi đầy đủ. Worker hiển thị block đang được giao thực tế; tiến độ chỉ tăng khi block xử lý xong. Không có sleep để giả lập xử lý; chu kỳ cập nhật giao diện là 0,2 giây nên request rất ngắn có thể xong giữa hai lần cập nhật.
+
+SRPT là xấp xỉ theo số mẫu chưa hoàn tất và chỉ chuyển tại ranh giới block. Không mặc định SRPT luôn thắng, đặc biệt với ít request hoặc nhiều worker. Khi Compare, tránh gửi thêm yêu cầu từ tab/API khác vì chúng cũng dùng chung pool; bộ nhớ đệm, tải máy và thứ tự chạy hai lượt có thể ảnh hưởng số đo. Đây là demo trực tiếp, không thay thế benchmark nhiều lần lặp.
+
 ## Phương pháp nén
 
 | Giá trị | Quy trình | Khôi phục |
@@ -151,10 +172,12 @@ Demo cục bộ không lưu bền trạng thái yêu cầu qua khởi động l�
 codec.py          WAV, Huffman, delta, lượng tử hóa, SAC
 scheduler.py      Pool dùng chung và FCFS/SRPT
 app.py            API, demo tiếng Việt, dạng sóng, timeline
+multiuser.py      Tab nhiều user, snapshot trực quan và so sánh hai chính sách
 dataset.py        Chọn, tải, xác minh MUSAN
 benchmark.py      Thí nghiệm, CSV, biểu đồ, tổng hợp
 test_codec.py     Kiểm thử codec, scheduler, API, giao diện
 test_dataset.py   Kiểm thử lựa chọn, ranh giới, workload
+test_multiuser.py Kiểm thử hàng đợi, workload, chỉ số và pool thực
 data/musan/       WAV cục bộ, manifest, catalog, giấy phép, báo cáo
 results/          Kết quả benchmark mới sau khi chạy
 ```
@@ -163,4 +186,4 @@ Seed/snapshot tái lập lựa chọn; thời gian phụ thuộc tải CPU, nhi�
 
 Kiểm thử dùng tín hiệu nhỏ có kiểm soát; không coi chúng là kết quả benchmark MUSAN. Chạy `pytest -q` để xác minh phiên bản hiện tại.
 
-Phiên bản cập nhật đã vượt qua **97 kiểm thử**, kiểm tra demo trên trình duyệt và chạy so sánh FCFS/SRPT bằng WAV gốc rất ngắn/rất dài. Đã đo lossless quick trên ba loại âm thanh, mỗi cấu hình ba lượt; xem [kết quả kiểm tra rút gọn](results/quick/summary.md). Chưa chạy toàn bộ benchmark đầy đủ.
+Phiên bản cập nhật đã vượt qua **103 kiểm thử**, bao gồm Multi-user Demo chạy qua pool thật, kiểm tra cùng workload cho hai scheduler và đối chiếu PCM giải nén ở chế độ lossless/lượng tử hóa. Đã kiểm tra trình duyệt với 4 user trên MUSAN gốc: một file 302 giây cùng ba file khoảng 1,2–1,4 giây; cả 8 request qua hai scheduler hoàn tất, file SAC tải được và giải nén khớp PCM gốc. Đã đo lossless quick trên ba loại âm thanh, mỗi cấu hình ba lượt; xem [kết quả kiểm tra rút gọn](results/quick/summary.md). Chưa chạy toàn bộ benchmark đầy đủ.

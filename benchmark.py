@@ -134,7 +134,7 @@ def warmup(pool: Scheduler, directory: Path):
         request = pool.submit(source, block_size=1024)
         result = pool.wait(request)
         decoded = pool.wait(pool.submit(result['output'], 'decompress'))
-        warmed_pids.update(e['pid'] for e in pool.snapshot()['events'] if 'pid' in e)
+        warmed_pids.update(e['pid'] for e in pool.snapshot([request])['events'] if 'pid' in e)
         Path(result['output']).unlink(missing_ok=True)
         Path(decoded['output']).unlink(missing_ok=True)
         if len(warmed_pids) >= pool.workers:

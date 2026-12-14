@@ -79,7 +79,7 @@ def waveform_plot(original, restored, rate, destination):
     return str(destination)
 
 
-def timeline_plot(events, destination):
+def timeline_plot(events, destination, origin=None, compact=False):
     from matplotlib import colormaps
     from matplotlib.figure import Figure
     with PLOT_LOCK:
@@ -87,26 +87,28 @@ def timeline_plot(events, destination):
         axis = figure.subplots()
         events = [e for e in events if 'start' in e and 'end' in e]
         if events:
-            origin = min(e['start'] for e in events)
+            origin = min(e['start'] for e in events) if origin is None else origin
             names = list(dict.fromkeys(e['request_id'] for e in sorted(events, key=lambda e: e.get('request_order', 0))))
             labels = {e['request_id']: e.get('request_label', e['request_id'][:8]) for e in events}
-            figure.set_size_inches(11, max(3.5, len(names) * .16))
+            figure.set_size_inches(7 if compact else 11, max(3.5, len(names) * .16))
             colors = {key: colormaps['turbo'](i / max(1, len(names) - 1)) for i, key in enumerate(names)}
+            colors.update({e['request_id']: e['user_color'] for e in events if 'user_color' in e})
             labeled = set()
             for event in events:
                 key = event['request_id']
                 axis.broken_barh([(event['start'] - origin, event['end'] - event['start'])],
                                 (event['slot'] - .35, .7), facecolors=colors[key],
-                                edgecolors='white', linewidth=.15,
+                                edgecolors='white', linewidth=0 if compact else .15,
                                 label=labels[key] if key not in labeled else None)
                 labeled.add(key)
-            axis.set_yticks(sorted({e['slot'] for e in events}))
+            slots = sorted({e['slot'] for e in events})
+            axis.set_yticks(slots, [f'Worker {slot + 1}' for slot in slots])
             if len(events) <= 30:
                 for event in events:
                     axis.text((event['start'] + event['end']) / 2 - origin, event['slot'],
                               f"{event['channel']}:{event['block_id']}", ha='center', va='center', fontsize=6)
-            axis.legend(loc='upper left', bbox_to_anchor=(1, 1), fontsize=7)
-        axis.set(xlabel='Thời gian từ block đầu tiên (giây)', ylabel='CPU worker', title='Thời gian thực thi block thực tế')
+            axis.legend(loc='upper left', bbox_to_anchor=(1, 1), fontsize=9 if compact else 7)
+        axis.set(xlabel='Thời gian (giây)', ylabel='CPU worker', title='Thời gian thực thi block thực tế')
         figure.savefig(destination, dpi=180)
     return str(destination)
 
@@ -305,6 +307,8 @@ def build_demo(server: FastAPI) -> gr.Blocks:
                 throughput = gr.JSON(label='Thông lượng và số yêu cầu hoàn tất')
                 launch.click(system_demo, [files, policy, workers, system_block, count, interval],
                              [requests, worker_status, throughput, gantt], concurrency_limit=1)
+        from multiuser import build_multiuser_tab
+        build_multiuser_tab(server)
         with gr.Tab('4 · Kết quả thí nghiệm'):
             refresh = gr.Button('Nạp kết quả đã đo')
             summary = gr.Markdown('Chạy `python benchmark.py --experiment all`, sau đó nạp kết quả.')
