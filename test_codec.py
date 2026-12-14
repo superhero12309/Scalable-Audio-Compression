@@ -4,6 +4,40 @@ import pytest
 
 from codec import read_wav, write_wav, huffman_encode, huffman_decode
 from codec import transform, inverse_transform, quality_metrics, METHODS, QUANTIZATION_STEPS
+from codec import compress_file, decompress_file, read_compressed, decode_block, assemble_wav
+
+
+@pytest.mark.parametrize('method', METHODS)
+@pytest.mark.parametrize('channels', [1, 2])
+@pytest.mark.parametrize('frames', [0, 1, 2051])
+def test_container(tmp_path, method, channels, frames):
+    values = np.random.default_rng(232).integers(-32768, 32768, (frames, channels), dtype=np.int16)
+    source, packed, result = [tmp_path / name for name in ('in.wav', 'packed.sac', 'out.wav')]
+    write_wav(source, values, 22050)
+    q = 64 if method.startswith('quantized') else 1
+    stats = compress_file(source, packed, method, q, 1024)
+    assert stats['compressed_bytes'] == packed.stat().st_size
+    assert stats['metadata_bytes'] + stats['payload_bytes'] == packed.stat().st_size
+    source.unlink()
+    metadata, blocks = read_compressed(packed)
+    decoded = [decode_block(b, method, q) for b in reversed(blocks)]
+    assemble_wav(metadata, decoded, result)
+    recovered, rate = read_wav(result)
+    expected = values if q == 1 else (values.astype(np.int32) // q * q + q//2).astype(np.int16)
+    assert rate == 22050
+    np.testing.assert_array_equal(recovered, expected)
+    decompress_file(packed, result)
+
+
+def test_corruption(tmp_path):
+    source, packed = tmp_path / 'in.wav', tmp_path / 'file.sac'
+    write_wav(source, np.arange(100, dtype=np.int16)[:, None], 8000)
+    compress_file(source, packed)
+    raw = packed.read_bytes()
+    for damaged in [b'', b'bad' + raw[3:], raw[:-1], raw + b'x', raw[:-1] + bytes([raw[-1] ^ 128])]:
+        packed.write_bytes(damaged)
+        with pytest.raises(ValueError):
+            decompress_file(packed, tmp_path / 'out.wav')
 
 
 @pytest.mark.parametrize('method', METHODS)

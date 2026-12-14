@@ -42,3 +42,19 @@ Supported Q: 1, 4, 16, 64, 256, 1024, 4096, 8192. Lossless modes require Q=1.
 Quality metrics use float64; exact nonzero signals have infinite SNR, silent
 exact reconstruction has undefined/NaN SNR, and erroneous silence has -inf SNR.
 Empty PCM has MSE 0 and accuracy 100%. 42 tests pass.
+
+## SAC binary format (phase 4)
+
+All integers are little endian, no pickle. Container header `<4sBIBBQBIII>`:
+magic SAC1, version u8=1, rate u32, depth u8=16, channels u8, frames u64,
+method u8 (index in METHODS), block samples u32, total blocks u32, Q u32.
+Each block header `<BIIiIIII>`: channel u8, block ID u32, original sample
+count u32, initial symbol i32, unique symbols u32, valid bits u32, payload
+bytes u32, CRC32 u32. Followed by sorted (symbol i32, frequency u32) entries
+and MSB-first payload with zero padding. CRC32 covers frequency table and
+payload; structural validation covers headers. CRC is error detection, not
+cryptographic authentication. For delta, symbol count is sample count minus
+one; otherwise it equals sample count. IDs are zero based. Empty audio has no
+blocks. The container preserves rate, channels and frames. Size metrics include
+headers, frequency tables and padding. 67 tests pass, including independent
+reopening, shuffled block assembly, stereo, empty WAV and damaged files.

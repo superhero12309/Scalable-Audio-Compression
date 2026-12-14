@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from collections import Counter
 import heapq
+import struct
+import zlib
 from pathlib import Path
 import wave
 
@@ -11,6 +13,9 @@ import numpy as np
 METHODS = ('huffman', 'delta', 'quantized', 'quantized_delta')
 QUANTIZATION_STEPS = (1, 4, 16, 64, 256, 1024, 4096, 8192)
 BLOCK_SIZES = (1024, 4096, 16384, 65536)
+HEADER = struct.Struct('<4sBIBBQBIII')
+BLOCK_HEADER = struct.Struct('<BIIiIIII')
+FREQUENCY = struct.Struct('<iI')
 
 
 def validate_parameters(method: str, q: int, block_size: int) -> None:
@@ -180,3 +185,124 @@ def huffman_decode(frequencies: dict[int, int], valid_bits: int,
     if node is not tree or len(values) != count or dict(Counter(values)) != frequencies:
         raise ValueError('Truncated or inconsistent Huffman stream.')
     return np.asarray(values, dtype=np.int32)
+
+
+def encode_block(samples: np.ndarray, channel: int, block_id: int,
+                 method: str, q: int) -> bytes:
+    """Serialize an independently decodable channel block with CRC32."""
+    initial, symbols = transform(samples, method, q)
+    frequencies, bits, payload = huffman_encode(symbols)
+    table = b''.join(FREQUENCY.pack(s, f) for s, f in sorted(frequencies.items()))
+    body = table + payload
+    return BLOCK_HEADER.pack(channel, block_id, len(samples), initial,
+                             len(frequencies), bits, len(payload), zlib.crc32(body)) + body
+
+
+def decode_block(block: bytes, method: str, q: int) -> tuple[int, int, np.ndarray]:
+    """Validate and decode a serialized block; no original audio is needed."""
+    if len(block) < BLOCK_HEADER.size:
+        raise ValueError('Truncated block header.')
+    channel, block_id, count, initial, unique, bits, size, checksum = BLOCK_HEADER.unpack_from(block)
+    body = block[BLOCK_HEADER.size:]
+    if len(body) != unique * FREQUENCY.size + size or zlib.crc32(body) != checksum:
+        raise ValueError('Invalid block length or checksum.')
+    frequencies = {}
+    for index in range(unique):
+        symbol, frequency = FREQUENCY.unpack_from(body, index * FREQUENCY.size)
+        if symbol in frequencies:
+            raise ValueError('Duplicate Huffman symbol.')
+        frequencies[symbol] = frequency
+    symbol_count = count - 1 if method in ('delta', 'quantized_delta') and count else count
+    symbols = huffman_decode(frequencies, bits, body[unique * FREQUENCY.size:], symbol_count)
+    return channel, block_id, inverse_transform(initial, symbols, method, q, count)
+
+
+def compression_jobs(path: str | Path, method: str = 'delta', q: int = 1,
+                     block_size: int = 16384) -> tuple[dict, list[tuple]]:
+    validate_parameters(method, q, block_size)
+    samples, rate = read_wav(path)
+    frames, channels = samples.shape
+    jobs = [(samples[start:start + block_size, channel].copy(), channel, start // block_size, method, q)
+            for channel in range(channels) for start in range(0, frames, block_size)]
+    metadata = dict(rate=rate, channels=channels, frames=frames, method=method,
+                    q=q, block_size=block_size, blocks=len(jobs))
+    return metadata, jobs
+
+
+def assemble_compressed(metadata: dict, blocks: list[bytes], output: str | Path) -> dict:
+    """Assemble in channel/block order, including every byte in size metrics."""
+    if len(blocks) != metadata['blocks']:
+        raise ValueError('Missing compressed blocks.')
+    blocks = sorted(blocks, key=lambda b: BLOCK_HEADER.unpack_from(b)[:2])
+    header = HEADER.pack(b'SAC1', 1, metadata['rate'], 16, metadata['channels'],
+                         metadata['frames'], METHODS.index(metadata['method']),
+                         metadata['block_size'], metadata['blocks'], metadata['q'])
+    Path(output).write_bytes(header + b''.join(blocks))
+    payload_bytes = sum(BLOCK_HEADER.unpack_from(block)[6] for block in blocks)
+    size = Path(output).stat().st_size
+    return dict(compressed_bytes=size, payload_bytes=payload_bytes, metadata_bytes=size - payload_bytes)
+
+
+def read_compressed(path: str | Path) -> tuple[dict, list[bytes]]:
+    """Parse bounded block lengths and validate IDs, counts and container layout."""
+    raw = Path(path).read_bytes()
+    if len(raw) < HEADER.size:
+        raise ValueError('Truncated SAC header.')
+    magic, version, rate, depth, channels, frames, method_id, block_size, count, q = HEADER.unpack_from(raw)
+    if magic != b'SAC1' or version != 1 or depth != 16 or channels not in (1, 2) or not 1 <= rate <= 768000 or method_id >= len(METHODS):
+        raise ValueError('Unsupported SAC header.')
+    method = METHODS[method_id]
+    validate_parameters(method, q, block_size)
+    blocks_per_channel = (frames + block_size - 1) // block_size
+    if count != channels * blocks_per_channel or count > (len(raw) - HEADER.size) // BLOCK_HEADER.size:
+        raise ValueError('Invalid block count.')
+    offset = HEADER.size
+    blocks, seen = [], set()
+    for _ in range(count):
+        if offset + BLOCK_HEADER.size > len(raw):
+            raise ValueError('Truncated SAC block.')
+        channel, block_id, samples, _, unique, bits, size, _ = BLOCK_HEADER.unpack_from(raw, offset)
+        if channel >= channels or block_id >= blocks_per_channel or (channel, block_id) in seen:
+            raise ValueError('Invalid or duplicate block ID.')
+        expected = min(block_size, frames - block_id * block_size)
+        if samples != expected or unique > samples or size != (bits + 7) // 8 or bits > samples * max(1, unique):
+            raise ValueError('Invalid block dimensions.')
+        end = offset + BLOCK_HEADER.size + unique * FREQUENCY.size + size
+        if end > len(raw):
+            raise ValueError('Truncated SAC payload.')
+        blocks.append(raw[offset:end])
+        seen.add((channel, block_id))
+        offset = end
+    if offset != len(raw):
+        raise ValueError('Unexpected trailing SAC data.')
+    metadata = dict(rate=rate, channels=channels, frames=frames, method=method,
+                    q=q, block_size=block_size, blocks=count)
+    return metadata, blocks
+
+
+def assemble_wav(metadata: dict, blocks: list[tuple], output: str | Path) -> None:
+    """Place blocks by IDs, independent of worker completion order."""
+    samples = np.empty((metadata['frames'], metadata['channels']), dtype=np.int16)
+    seen = set()
+    for channel, block_id, values in blocks:
+        start = block_id * metadata['block_size']
+        expected = min(metadata['block_size'], metadata['frames'] - start)
+        if (channel, block_id) in seen or not 0 <= channel < metadata['channels'] or start < 0 or expected <= 0 or len(values) != expected:
+            raise ValueError('Invalid reconstructed block.')
+        samples[start:start + len(values), channel] = values
+        seen.add((channel, block_id))
+    if len(seen) != metadata['blocks']:
+        raise ValueError('Missing reconstructed blocks.')
+    write_wav(output, samples, metadata['rate'])
+
+
+def compress_file(source: str | Path, output: str | Path, method: str = 'delta',
+                  q: int = 1, block_size: int = 16384) -> dict:
+    """Sequential reference path; the server uses the shared scheduler instead."""
+    metadata, jobs = compression_jobs(source, method, q, block_size)
+    return assemble_compressed(metadata, [encode_block(*job) for job in jobs], output)
+
+
+def decompress_file(source: str | Path, output: str | Path) -> None:
+    metadata, blocks = read_compressed(source)
+    assemble_wav(metadata, [decode_block(block, metadata['method'], metadata['q']) for block in blocks], output)
